@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 import tempfile
@@ -8,7 +8,8 @@ import os
 from pathlib import Path
 import shutil
 
-from database import SessionLocal, get_jobs, create_job, delete_job, JobDescription, create_resume, get_resumes_by_jd, Assessment, get_resume_by_id
+from database import SessionLocal, User, get_jobs, create_job, delete_job, JobDescription, create_resume, get_resumes_by_jd, Assessment, get_resume_by_id
+from routers.auth import get_current_user, require_recruiter
 from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata, delete_job_vectors, search_historical_resumes
 from extractor import extract_resume, extract_text_from_pdf, extract_skills
 from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
@@ -27,7 +28,7 @@ class JobCreateRequest(BaseModel):
     collaborators: List[str] = []
 
 @router.get("/jobs/all")
-def get_all_jobs_endpoint():
+def get_all_jobs_endpoint(current_user: User = Depends(get_current_user)):
     logger.info("Fetching all jobs")
     from database import get_all_jobs
     jobs = get_all_jobs()
@@ -48,7 +49,8 @@ def get_all_jobs_endpoint():
     ]
 
 @router.get("/jobs")
-def list_jobs(user_id: int):
+def list_jobs(current_user: User = Depends(require_recruiter)):
+    user_id = current_user.id
     logger.info(f"Listing jobs for user: {user_id}")
     jobs = get_jobs(user_id)
     return [
@@ -67,14 +69,25 @@ def list_jobs(user_id: int):
     ]
 
 @router.post("/jobs")
-def create_job_endpoint(req: JobCreateRequest, user_id: int):
+def create_job_endpoint(req: JobCreateRequest, current_user: User = Depends(require_recruiter)):
+    user_id = current_user.id
     logger.info(f"Creating job '{req.title}' for user: {user_id}")
     job = create_job(user_id, req.title, req.raw_text, req.requirements, req.location, req.department, req.collaborators)
     return {"id": job.id, "title": job.title, "created_at": job.created_at.isoformat()}
 
 @router.put("/jobs/{job_id}")
-def update_job_endpoint(job_id: int, req: JobCreateRequest):
+def update_job_endpoint(job_id: int, req: JobCreateRequest, current_user: User = Depends(require_recruiter)):
     logger.info(f"Updating job: {job_id}")
+    db = SessionLocal()
+    try:
+        existing = db.query(JobDescription).filter(JobDescription.id == job_id).first()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if existing.recruiter_id != current_user.id:
+            raise HTTPException(status_code=403, detail="Not authorized to modify this job")
+    finally:
+        db.close()
+
     from database import update_job
     job = update_job(job_id, req.title, req.raw_text, req.requirements, req.location, req.department, req.collaborators)
     if not job:
@@ -82,7 +95,8 @@ def update_job_endpoint(job_id: int, req: JobCreateRequest):
     return {"status": "success", "message": "Job updated"}
 
 @router.delete("/jobs/{job_id}")
-def delete_job_endpoint(job_id: int, user_id: int):
+def delete_job_endpoint(job_id: int, current_user: User = Depends(require_recruiter)):
+    user_id = current_user.id
     logger.info(f"Deleting job: {job_id} by user: {user_id}")
     # Remove resume files associated with the job before deleting DB rows
     try:
@@ -91,6 +105,9 @@ def delete_job_endpoint(job_id: int, user_id: int):
         if not job:
             db.close()
             raise HTTPException(status_code=404, detail="Job not found")
+        if job.recruiter_id != user_id:
+            db.close()
+            raise HTTPException(status_code=403, detail="Not authorized to delete this job")
 
         # delete associated resume files (best-effort)
         for r in job.resumes or []:
@@ -120,6 +137,7 @@ def delete_job_endpoint(job_id: int, user_id: int):
 async def upload_resumes(
     job_id: int = Form(...),
     files: List[UploadFile] = File(...),
+    current_user: User = Depends(require_recruiter),
 ):
     logger.info(f"Uploading {len(files)} resumes for job_id: {job_id}")
     results = []
@@ -130,6 +148,8 @@ async def upload_resumes(
     
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    if job.recruiter_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to upload resumes for this job")
 
     data_dir = Path(__file__).parent / "data" / "resumes"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -191,8 +211,17 @@ async def upload_resumes(
     return {"status": "success", "processed": len(results), "results": results}
 
 @router.get("/recruiter/candidates/{jd_id}")
-def get_candidates(jd_id: int):
+def get_candidates(jd_id: int, current_user: User = Depends(require_recruiter)):
     logger.info(f"Getting candidates for jd_id: {jd_id}")
+    db_check = SessionLocal()
+    try:
+        job = db_check.query(JobDescription).filter(JobDescription.id == jd_id).first()
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if job.recruiter_id != current_user.id:
+            raise HTTPException(status_code=403, detail="Not authorized to view candidates for this job")
+    finally:
+        db_check.close()
     resumes = get_resumes_by_jd(jd_id)
     output = []
     for r in resumes:
@@ -238,12 +267,31 @@ def get_candidates(jd_id: int):
     return output
 
 
+def _authorize_resume_access(resume, current_user: User) -> None:
+    if (current_user.role or "").upper() == "RECRUITER":
+        if resume.jd_id is None:
+            return
+        db = SessionLocal()
+        try:
+            job = db.query(JobDescription).filter(JobDescription.id == resume.jd_id).first()
+            if job and job.recruiter_id == current_user.id:
+                return
+        finally:
+            db.close()
+        raise HTTPException(status_code=403, detail="Not authorized to access this resume")
+
+    if resume.candidate_id == current_user.id or resume.candidate_email == current_user.email:
+        return
+    raise HTTPException(status_code=403, detail="Not authorized to access this resume")
+
+
 @router.get("/recruiter/resume/{resume_id}")
-def get_resume_text(resume_id: int):
+def get_resume_text(resume_id: int, current_user: User = Depends(get_current_user)):
     logger.info(f"Fetching resume text for id: {resume_id}")
     r = get_resume_by_id(resume_id)
     if not r:
         raise HTTPException(status_code=404, detail="Resume not found")
+    _authorize_resume_access(r, current_user)
     file_path = r.file_path
     download_url = None
     text = None
@@ -262,18 +310,40 @@ def get_resume_text(resume_id: int):
 
 
 @router.get("/recruiter/search-resumes")
-def search_resumes_endpoint(query: str, jd_id: Optional[int] = None, limit: int = 10):
+def search_resumes_endpoint(
+    query: str,
+    jd_id: Optional[int] = None,
+    limit: int = 10,
+    current_user: User = Depends(require_recruiter),
+):
     logger.info(f"Searching historical resumes for query='{query}', jd_id={jd_id}")
+    if jd_id is not None:
+        db = SessionLocal()
+        try:
+            job = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+            if not job:
+                raise HTTPException(status_code=404, detail="Job not found")
+            if job.recruiter_id != current_user.id:
+                raise HTTPException(status_code=403, detail="Not authorized to search resumes for this job")
+        finally:
+            db.close()
+    else:
+        # Filter to only jobs owned by this recruiter
+        owned_jids = {j.id for j in get_jobs(current_user.id)}
+        hits = search_historical_resumes(query=query, jd_id=None, k=limit * 3)
+        filtered = [h for h in hits if h.get("jd_id") in owned_jids][:limit]
+        return {"query": query, "jd_id": jd_id, "results": filtered}
+
     hits = search_historical_resumes(query=query, jd_id=jd_id, k=limit)
     return {"query": query, "jd_id": jd_id, "results": hits}
 
 
-
 @router.get("/recruiter/resume/{resume_id}/download")
-def download_resume(resume_id: int):
+def download_resume(resume_id: int, current_user: User = Depends(get_current_user)):
     r = get_resume_by_id(resume_id)
     if not r or not r.file_path:
         raise HTTPException(status_code=404, detail="Resume not found")
+    _authorize_resume_access(r, current_user)
     p = Path(r.file_path)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Resume file not found on disk")

@@ -48,8 +48,9 @@ class TestAssessmentScoring(unittest.TestCase):
             integrity_score=95.0,  # Should be ignored in favor of SessionLog suspicion_score=40
         )
 
+        fake_user = database.User(id=2, email="scoring_test@example.com", role="INDIVIDUAL")
         with patch.object(candidate.agent_5_interview_evaluator, "run", return_value=fake_eval):
-            submit_resp = candidate.submit_assessment(req)
+            submit_resp = candidate.submit_assessment(req, current_user=fake_user)
 
         scores = submit_resp["scores"]
         self.assertEqual(scores["integrity_score"], 60.0)
@@ -60,7 +61,7 @@ class TestAssessmentScoring(unittest.TestCase):
         self.assertEqual(scores["technical_score"], 75.0)
         self.assertEqual(scores["overall_score"], 75.0)
 
-        results_resp = interview.get_results(session_id)
+        results_resp = interview.get_results(session_id, current_user=fake_user)
         self.assertEqual(results_resp["integrity_score"], 60.0)
         self.assertEqual(results_resp["scores"]["technical_score"], 75.0)
         self.assertEqual(results_resp["scores"]["dsa_score"], 50.0)

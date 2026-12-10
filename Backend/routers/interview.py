@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 import tempfile
@@ -8,6 +8,7 @@ import traceback
 from pathlib import Path
 
 from database import SessionLocal, User, create_resume, Resume
+from routers.auth import get_current_user
 from api_utils import create_session, get_session, update_session, decode_base64_frame, log_integrity_event
 from dependencies import get_detectors, get_session_proctor_lock, get_session_behavior_engine
 from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
@@ -41,10 +42,13 @@ async def screen(
     resume: UploadFile = File(...),
     jd_text: str = Form(...),
     job_title: str = Form("Target Role"),
-    candidate_email: str = Form("candidate@demo.ai")
+    candidate_email: Optional[str] = Form(None),
+    current_user: User = Depends(get_current_user),
 ):
-    logger.info(f"Screening candidate {candidate_email} for role '{job_title}'")
+    effective_email = current_user.email
+    logger.info(f"Screening candidate {effective_email} for role '{job_title}'")
     session_id = create_session()
+    update_session(session_id, "user_id", current_user.id)
     
     # Save file persistently
     import time
@@ -82,9 +86,9 @@ async def screen(
             questions = agent_1_interviewer.run(ats, evaluation)
             assessment = agent_4_assessor.generate_assessment(ats)
         
-        # Link to user if exists
+        # Link to authenticated user
         db_session = SessionLocal()
-        user = db_session.query(User).filter(User.email == candidate_email).first()
+        user = db_session.query(User).filter(User.id == current_user.id).first()
         
         # Generate profile_data to keep Candidate Profile updated
         import re
@@ -154,10 +158,10 @@ async def screen(
                 break
 
         profile_data = {
-            "name": user.full_name if (user and user.full_name) else candidate_email.split("@")[0].title(),
+            "name": user.full_name if (user and user.full_name) else effective_email.split("@")[0].title(),
             "title": job_title,
             "location": location,
-            "email": candidate_email,
+            "email": effective_email,
             "phone": phone,
             "summary": summary_text,
             "skills": resume_skills,
@@ -170,7 +174,7 @@ async def screen(
         if user:
             user.skills = list(sorted(set(resume_skills)))
             if not user.full_name:
-                user.full_name = candidate_email.split("@")[0].title()
+                user.full_name = effective_email.split("@")[0].title()
             if location and not user.location:
                 user.location = location
             db_session.commit()
@@ -187,7 +191,7 @@ async def screen(
         update_session(session_id, "screener", data)
         
         resume_obj = create_resume(
-            candidate_email=candidate_email,
+            candidate_email=effective_email,
             file_path=tmp_path,
             file_name=resume.filename,
             jd_id=None,
@@ -214,10 +218,12 @@ class ProctorRequest(BaseModel):
     frame_b64: str
 
 @router.post("/proctor")
-def proctor(req: ProctorRequest):
+def proctor(req: ProctorRequest, current_user: User = Depends(get_current_user)):
     session = get_session(req.session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+    if session.get("user_id") is not None and session.get("user_id") != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to access this session")
     
     frame = decode_base64_frame(req.frame_b64)
     if frame is None:
@@ -264,11 +270,17 @@ def proctor(req: ProctorRequest):
     }
 
 @router.get("/results/{session_id}")
-def get_results(session_id: str):
+def get_results(session_id: str, current_user: User = Depends(get_current_user)):
     logger.info(f"Fetching results for session: {session_id}")
     session = get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+    if (
+        session.get("user_id") is not None
+        and session.get("user_id") != current_user.id
+        and (current_user.role or "").upper() != "RECRUITER"
+    ):
+        raise HTTPException(status_code=403, detail="Not authorized to view this session")
 
     # Get behavior summary from session-isolated rules engine (or persisted session summary)
     rules_obj = get_session_behavior_engine(session_id)

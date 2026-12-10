@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Header, Query
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Header, Query, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 import tempfile, os
@@ -10,7 +10,7 @@ from code_executor import execute_code
 from dependencies import get_session_behavior_engine
 import agent_5_interview_evaluator
 from logger import logger
-from routers.auth import resolve_user_id
+from routers.auth import get_current_user
 
 router = APIRouter(prefix="/api", tags=["candidate"])
 
@@ -86,12 +86,8 @@ def clean_skills_list(skills_list):
     return cleaned
 
 @router.get("/individual/profile")
-def get_profile(user_id: Optional[int] = Query(None), authorization: Optional[str] = Header(None)):
-    try:
-        resolved_id = resolve_user_id(user_id, authorization)
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=str(e))
-        
+def get_profile(current_user: User = Depends(get_current_user)):
+    resolved_id = current_user.id
     logger.info(f"Fetching profile for user: {resolved_id}")
     db = SessionLocal()
     try:
@@ -140,12 +136,8 @@ def get_profile(user_id: Optional[int] = Query(None), authorization: Optional[st
         db.close()
 
 @router.get("/individual/history")
-def get_history(user_id: Optional[int] = Query(None), authorization: Optional[str] = Header(None)):
-    try:
-        resolved_id = resolve_user_id(user_id, authorization)
-    except Exception as e:
-        raise HTTPException(status_code=401, detail=str(e))
-        
+def get_history(current_user: User = Depends(get_current_user)):
+    resolved_id = current_user.id
     logger.info(f"Fetching history for user: {resolved_id}")
     assessments = get_assessments_by_user(resolved_id)
     return [
@@ -162,12 +154,8 @@ def get_history(user_id: Optional[int] = Query(None), authorization: Optional[st
     ]
 
 @router.get("/individual/resume-suggestions")
-def get_resume_suggestions(user_id: Optional[int] = Query(None), authorization: Optional[str] = Header(None)):
-    try:
-        resolved_id = resolve_user_id(user_id, authorization)
-    except Exception as e:
-        raise HTTPException(status_code=401, detail=str(e))
-        
+def get_resume_suggestions(current_user: User = Depends(get_current_user)):
+    resolved_id = current_user.id
     logger.info(f"Fetching resume suggestions for user: {resolved_id}")
     # Fetch the last resume uploaded by this user
     db_session = SessionLocal()
@@ -189,10 +177,11 @@ def get_resume_suggestions(user_id: Optional[int] = Query(None), authorization: 
 @router.post("/individual/apply")
 async def apply_to_job(
     job_id: int = Form(...),
-    user_id: int = Form(...),
     file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
 ):
     """Candidate uploads their resume to apply for a specific job."""
+    user_id = current_user.id
     logger.info(f"User {user_id} applying to job {job_id} with file: {file.filename}")
 
     db_session = SessionLocal()
@@ -282,7 +271,7 @@ class CodeExecuteRequest(BaseModel):
     test_cases: List[dict]
 
 @router.post("/code/execute")
-def execute_code_endpoint(req: CodeExecuteRequest):
+def execute_code_endpoint(req: CodeExecuteRequest, current_user: User = Depends(get_current_user)):
     logger.info(f"Executing code for language: {req.language}")
     result = execute_code(req.code, req.language, req.test_cases)
     return result
@@ -291,15 +280,15 @@ class AssessmentSubmitRequest(BaseModel):
     session_id: str
     interview_answers: List[dict] = []
     resume_id: Optional[int] = 1
-    user_id: Optional[int] = 2
+    user_id: Optional[int] = None
     mcq_score: float
     dsa_code: str
     dsa_feedback: dict
     integrity_score: Optional[float] = None
 
 @router.post("/individual/submit-assessment")
-def submit_assessment(req: AssessmentSubmitRequest):
-    logger.info(f"Submitting assessment for session: {req.session_id}")
+def submit_assessment(req: AssessmentSubmitRequest, current_user: User = Depends(get_current_user)):
+    logger.info(f"Submitting assessment for session: {req.session_id} by user {current_user.id}")
     # Evaluate interview answers using agent_5
     mock_interview_feedback = {}
     if req.interview_answers:
@@ -331,7 +320,7 @@ def submit_assessment(req: AssessmentSubmitRequest):
 
     assessment = create_assessment(
         resume_id=req.resume_id or 1,
-        individual_id=req.user_id or 2,
+        individual_id=current_user.id,
         mcq_score=req.mcq_score,
         dsa_code=req.dsa_code,
         dsa_feedback=req.dsa_feedback,
@@ -511,35 +500,15 @@ async def analyze_resume_endpoint(
     jd: Optional[str] = Form(None),
     jd_text: Optional[str] = Form(None),
     job_title: str = Form("Target Role"),
-    authorization: Optional[str] = Header(None)
+    current_user: User = Depends(get_current_user),
 ):
     import re
     logger.info(f"Analyzing resume for job title '{job_title}'")
-    
-    # 1. Resolve user from token
-    user_id = None
-    if authorization:
-        try:
-            parts = authorization.split(" ")
-            if len(parts) == 2 and parts[0].lower() == "bearer":
-                token = parts[1]
-                from routers.auth import decode_jwt_token
-                payload = decode_jwt_token(token)
-                if payload and "user_id" in payload:
-                    user_id = int(payload["user_id"])
-                elif token.startswith("demo-token-"):
-                    user_id = int(token.replace("demo-token-", ""))
-                elif token.startswith("google-token-"):
-                    user_id = int(token.replace("google-token-", ""))
-        except Exception:
-            pass
 
+    user_id = current_user.id
     db = SessionLocal()
-    user = None
-    if user_id:
-        user = db.query(User).filter(User.id == user_id).first()
-    
-    email = user.email if user else "candidate@demo.ai"
+    user = db.query(User).filter(User.id == user_id).first()
+    email = user.email if user else current_user.email
     
     # 2. Save file persistently
     import time
