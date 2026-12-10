@@ -222,27 +222,29 @@ async def apply_to_job(
         tmp_path = tmp.name
 
     try:
+        import uuid
         from extractor import extract_resume, extract_skills
-        from vector_store import store_resume_chunks, store_jd_requirements_tagged, clear_collections, store_skills
+        from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
         from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
         import agent_3_validator
 
-        clear_collections()
-        chunks = extract_resume(tmp_path)
-        store_resume_chunks(chunks)
-        jd_items = _extract_jd_requirements(job.raw_text)
-        resume_items = _extract_resume_skill_items(chunks)
+        apply_scope = f"apply-{uuid.uuid4()}"
+        with vector_scope(scope_id=apply_scope, jd_id=job_id):
+            chunks = extract_resume(tmp_path)
+            store_resume_chunks(chunks)
+            jd_items = _extract_jd_requirements(job.raw_text)
+            resume_items = _extract_resume_skill_items(chunks)
 
-        # Extract structured skills from resume and JD
-        resume_skills = extract_skills(" ".join([c.content for c in chunks]))
-        jd_skills = jd_items
-        
-        # Store skills in ChromaDB
-        store_skills(resume_skills, "resume")
-        store_skills(jd_skills, "jd")
+            # Extract structured skills from resume and JD
+            resume_skills = extract_skills(" ".join([c.content for c in chunks]))
+            jd_skills = jd_items
+            
+            # Store skills in ChromaDB
+            store_skills(resume_skills, "resume")
+            store_skills(jd_skills, "jd")
 
-        store_jd_requirements_tagged(jd_items, resume_items, job.title)
-        ats = agent_3_validator.run(job.raw_text)
+            store_jd_requirements_tagged(jd_items, resume_items, job.title)
+            ats = agent_3_validator.run(job.raw_text)
 
         result_data = {
             "ats_score": ats.ats_score,
@@ -257,6 +259,7 @@ async def apply_to_job(
             jd_id=job_id,
             analysis_data=result_data,
         )
+        tag_scope_metadata(apply_scope, resume_id=resume.id, jd_id=job_id)
 
         return {
             "status": "success",
@@ -532,32 +535,34 @@ async def analyze_resume_endpoint(
     success = False
         
     try:
-        from vector_store import store_resume_chunks, store_jd_requirements_tagged, clear_collections, store_skills
+        import uuid
+        from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
         from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
         from extractor import extract_resume, extract_text_from_pdf, extract_skills
         import agent_3_validator
         
-        clear_collections()
-        chunks = extract_resume(tmp_path)
-        store_resume_chunks(chunks)
-        
-        raw_text = extract_text_from_pdf(tmp_path)
-        
-        actual_jd = jd or jd_text or "General Skill Assessment"
-        jd_items = _extract_jd_requirements(actual_jd)
-        resume_items = _extract_resume_skill_items(chunks)
+        analyze_scope = f"analyze-{uuid.uuid4()}"
+        with vector_scope(scope_id=analyze_scope):
+            chunks = extract_resume(tmp_path)
+            store_resume_chunks(chunks)
+            
+            raw_text = extract_text_from_pdf(tmp_path)
+            
+            actual_jd = jd or jd_text or "General Skill Assessment"
+            jd_items = _extract_jd_requirements(actual_jd)
+            resume_items = _extract_resume_skill_items(chunks)
 
-        # Extract structured skills from resume and JD
-        resume_skills = extract_skills(" ".join([c.content for c in chunks]))
-        jd_skills = jd_items
-        
-        # Store skills in ChromaDB
-        store_skills(resume_skills, "resume")
-        store_skills(jd_skills, "jd")
-        
-        store_jd_requirements_tagged(jd_items, resume_items, job_title)
-        
-        ats = agent_3_validator.run(actual_jd)
+            # Extract structured skills from resume and JD
+            resume_skills = extract_skills(" ".join([c.content for c in chunks]))
+            jd_skills = jd_items
+            
+            # Store skills in ChromaDB
+            store_skills(resume_skills, "resume")
+            store_skills(jd_skills, "jd")
+            
+            store_jd_requirements_tagged(jd_items, resume_items, job_title)
+            
+            ats = agent_3_validator.run(actual_jd)
         
         # Calculate dynamic breakdown and suggestions
         scores = calculate_dynamic_scores(raw_text, ats, actual_jd, job_title)
@@ -667,6 +672,7 @@ async def analyze_resume_endpoint(
             jd_id=None,
             analysis_data=result_data
         )
+        tag_scope_metadata(analyze_scope, resume_id=resume_obj.id)
         
         # 4. If user is logged in, also update their skills, location, and full_name in user table if empty
         if user:

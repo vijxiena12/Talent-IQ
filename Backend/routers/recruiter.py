@@ -1,14 +1,15 @@
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel
-from typing import List
+from typing import List, Optional
 import tempfile
 import time
+import uuid
 import os
 from pathlib import Path
 import shutil
 
 from database import SessionLocal, get_jobs, create_job, delete_job, JobDescription, create_resume, get_resumes_by_jd, Assessment, get_resume_by_id
-from vector_store import store_resume_chunks, store_jd_requirements_tagged, clear_collections, store_skills
+from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata, delete_job_vectors, search_historical_resumes
 from extractor import extract_resume, extract_text_from_pdf, extract_skills
 from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
 from fastapi.responses import FileResponse
@@ -107,6 +108,7 @@ def delete_job_endpoint(job_id: int, user_id: int):
         success = delete_job(job_id)
         if not success:
             raise HTTPException(status_code=404, detail="Job not found")
+        delete_job_vectors(job_id)
         return {"status": "success", "message": "Job deleted"}
     except HTTPException:
         raise
@@ -141,23 +143,24 @@ async def upload_resumes(
             with open(dest_path, "wb") as f:
                 f.write(contents)
 
-            clear_collections()
-            chunks = extract_resume(str(dest_path))
-            store_resume_chunks(chunks)
-            jd_items = _extract_jd_requirements(job.raw_text)
-            resume_items = _extract_resume_skill_items(chunks)
+            bulk_scope = f"bulk-{uuid.uuid4()}"
+            with vector_scope(scope_id=bulk_scope, jd_id=job_id):
+                chunks = extract_resume(str(dest_path))
+                store_resume_chunks(chunks)
+                jd_items = _extract_jd_requirements(job.raw_text)
+                resume_items = _extract_resume_skill_items(chunks)
 
-            # Extract structured skills from resume and JD
-            resume_skills = extract_skills(" ".join([c.content for c in chunks]))
-            jd_skills = jd_items
-            
-            # Store skills in ChromaDB
-            store_skills(resume_skills, "resume")
-            store_skills(jd_skills, "jd")
+                # Extract structured skills from resume and JD
+                resume_skills = extract_skills(" ".join([c.content for c in chunks]))
+                jd_skills = jd_items
+                
+                # Store skills in ChromaDB
+                store_skills(resume_skills, "resume")
+                store_skills(jd_skills, "jd")
 
-            store_jd_requirements_tagged(jd_items, resume_items, job.title)
+                store_jd_requirements_tagged(jd_items, resume_items, job.title)
 
-            ats = agent_3_validator.run(job.raw_text)
+                ats = agent_3_validator.run(job.raw_text)
 
             result_data = {
                 "ats_score": ats.ats_score,
@@ -172,6 +175,7 @@ async def upload_resumes(
                 jd_id=job_id,
                 analysis_data=result_data
             )
+            tag_scope_metadata(bulk_scope, resume_id=resume.id, jd_id=job_id)
 
             results.append({"id": resume.id, "file": file.filename, "score": ats.ats_score})
         except Exception as e:
@@ -252,6 +256,13 @@ def get_resume_text(resume_id: int):
         text = "Resume file is not available on server. Please re-upload the resume."
 
     return {"id": r.id, "file_name": r.file_name, "text": text, "download_url": download_url}
+
+
+@router.get("/recruiter/search-resumes")
+def search_resumes_endpoint(query: str, jd_id: Optional[int] = None, limit: int = 10):
+    logger.info(f"Searching historical resumes for query='{query}', jd_id={jd_id}")
+    hits = search_historical_resumes(query=query, jd_id=jd_id, k=limit)
+    return {"query": query, "jd_id": jd_id, "results": hits}
 
 
 

@@ -347,19 +347,30 @@ def _is_likely_real_skill(req: str) -> bool:
     return False
 
 
+from contextvars import ContextVar
+
 # ── SIMILARITY-BASED SKILL MATCHING ───────────────────────────────────────────
-_skill_embedding_cache = {}  # Cache embeddings to avoid recomputation
+_skill_embedding_cache_var: ContextVar[dict | None] = ContextVar("agent3_skill_embedding_cache", default=None)
+
+
+def _get_cache_dict() -> dict:
+    cache = _skill_embedding_cache_var.get()
+    if cache is None:
+        cache = {}
+        _skill_embedding_cache_var.set(cache)
+    return cache
 
 
 def _get_cached_embedding(skill: str):
-    """Get embedding for a skill, using cache to avoid recomputation."""
-    if skill not in _skill_embedding_cache:
+    """Get embedding for a skill, using per-request ContextVar cache to avoid race conditions."""
+    cache = _get_cache_dict()
+    if skill not in cache:
         try:
-            _skill_embedding_cache[skill] = embed_single(skill)
+            cache[skill] = embed_single(skill)
         except Exception as e:
             print(f"[agent_3] Embedding error for '{skill}': {e}")
-            _skill_embedding_cache[skill] = None
-    return _skill_embedding_cache[skill]
+            cache[skill] = None
+    return cache[skill]
 
 
 def _get_skill_weight(skill: str) -> float:
@@ -643,7 +654,7 @@ def _match_skills_similarity(resume_skills: list, jd_skills: list, debug=True) -
 
     if debug:
         print(f"\n[agent_3] ===== EMBEDDING CACHE DEBUG =====")
-        for skill, embedding in _skill_embedding_cache.items():
+        for skill, embedding in _get_cache_dict().items():
             if embedding is not None:
                 # Show first 5 values of embedding to verify they're different
                 emb_sample = embedding[:5] if hasattr(embedding, '__getitem__') else "N/A"
@@ -660,9 +671,7 @@ def run(jd_text=None, verbose=True) -> ATSResult:
     NEW: Skill-based similarity matching using structured skills from ChromaDB.
     More deterministic and consistent across domains.
     """
-    global _skill_embedding_cache
-    _skill_embedding_cache = {}  # Clear cache for fresh run
-    
+    token = _skill_embedding_cache_var.set({})  # Isolated cache for this run
     try:
         # Get structured skills from ChromaDB
         resume_skills = get_skills("resume")
@@ -728,6 +737,8 @@ def run(jd_text=None, verbose=True) -> ATSResult:
         traceback.print_exc()
         # Fallback to legacy matching
         return _run_legacy_matching(jd_text, verbose)
+    finally:
+        _skill_embedding_cache_var.reset(token)
 
 
 def _run_legacy_matching(jd_text=None, verbose=True) -> ATSResult:

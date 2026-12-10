@@ -10,7 +10,7 @@ from pathlib import Path
 from database import SessionLocal, User, create_resume, Resume
 from api_utils import create_session, get_session, update_session, decode_base64_frame, log_integrity_event
 from dependencies import get_detectors
-from vector_store import store_resume_chunks, store_jd_requirements_tagged, clear_collections, store_skills
+from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
 from extractor import extract_resume, extract_skills
 from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
 import agent_3_validator, agent_2_evaluator, agent_1_interviewer, agent_4_assessor
@@ -61,26 +61,26 @@ async def screen(
     success = False
     
     try:
-        clear_collections()
-        chunks = extract_resume(tmp_path)
-        store_resume_chunks(chunks)
-        jd_items = _extract_jd_requirements(jd_text)
-        resume_items = _extract_resume_skill_items(chunks)
+        with vector_scope(scope_id=session_id, session_id=session_id):
+            chunks = extract_resume(tmp_path)
+            store_resume_chunks(chunks)
+            jd_items = _extract_jd_requirements(job_text := jd_text)
+            resume_items = _extract_resume_skill_items(chunks)
 
-        # Extract structured skills from resume and JD
-        resume_skills = extract_skills(" ".join([c.content for c in chunks]))
-        jd_skills = jd_items
-        
-        # Store skills in ChromaDB
-        store_skills(resume_skills, "resume")
-        store_skills(jd_skills, "jd")
-        
-        store_jd_requirements_tagged(jd_items, resume_items, job_title)
-        
-        ats = agent_3_validator.run(jd_text)
-        evaluation = agent_2_evaluator.run(ats)
-        questions = agent_1_interviewer.run(ats, evaluation)
-        assessment = agent_4_assessor.generate_assessment(ats)
+            # Extract structured skills from resume and JD
+            resume_skills = extract_skills(" ".join([c.content for c in chunks]))
+            jd_skills = jd_items
+            
+            # Store skills in ChromaDB
+            store_skills(resume_skills, "resume")
+            store_skills(jd_skills, "jd")
+            
+            store_jd_requirements_tagged(jd_items, resume_items, job_title)
+            
+            ats = agent_3_validator.run(job_text)
+            evaluation = agent_2_evaluator.run(ats)
+            questions = agent_1_interviewer.run(ats, evaluation)
+            assessment = agent_4_assessor.generate_assessment(ats)
         
         # Link to user if exists
         db_session = SessionLocal()
@@ -193,6 +193,7 @@ async def screen(
             jd_id=None,
             analysis_data=data
         )
+        tag_scope_metadata(session_id, resume_id=resume_obj.id, session_id=session_id)
         db_session.close()
         
         logger.info(f"Screening completed. Session created: {session_id}")

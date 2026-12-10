@@ -1,6 +1,8 @@
 import re
 import chromadb
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from embedder import embed_texts, embed_single
@@ -20,6 +22,87 @@ except Exception as exc:
 collection = client.get_or_create_collection("resume")
 jd_collection = client.get_or_create_collection("jd_requirements")
 
+_scope_var: ContextVar[dict | None] = ContextVar("talentiq_vector_scope", default=None)
+
+
+def get_active_scope() -> dict:
+    return dict(_scope_var.get() or {})
+
+
+@contextmanager
+def vector_scope(
+    scope_id: str | None = None,
+    session_id: str | None = None,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+):
+    """Isolate ChromaDB writes and reads to a specific request/job/resume scope."""
+    resolved_scope = scope_id or str(uuid.uuid4())
+    payload = {
+        "scope_id": resolved_scope,
+        "session_id": session_id,
+        "resume_id": resume_id,
+        "jd_id": jd_id,
+    }
+    token = _scope_var.set(payload)
+    try:
+        yield resolved_scope
+    finally:
+        _scope_var.reset(token)
+
+
+def _scope_metadata(
+    base: dict | None = None,
+    scope_id: str | None = None,
+    session_id: str | None = None,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+) -> dict:
+    active = get_active_scope()
+    meta = dict(base or {})
+    eff_scope = scope_id if scope_id is not None else active.get("scope_id")
+    eff_session = session_id if session_id is not None else active.get("session_id")
+    eff_resume = resume_id if resume_id is not None else active.get("resume_id")
+    eff_jd = jd_id if jd_id is not None else active.get("jd_id")
+
+    if eff_scope is not None:
+        meta["scope_id"] = str(eff_scope)
+    if eff_session is not None:
+        meta["session_id"] = str(eff_session)
+    if eff_resume is not None:
+        meta["resume_id"] = int(eff_resume)
+    if eff_jd is not None:
+        meta["jd_id"] = int(eff_jd)
+    return meta
+
+
+def _build_where(
+    clauses: list[dict] | None = None,
+    scope_id: str | None = None,
+    session_id: str | None = None,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+    use_active_scope: bool = True,
+) -> dict | None:
+    conditions = list(clauses or [])
+    active = get_active_scope() if use_active_scope else {}
+
+    eff_scope = scope_id if scope_id is not None else active.get("scope_id")
+    if eff_scope is not None:
+        conditions.append({"scope_id": {"$eq": str(eff_scope)}})
+    if session_id is not None:
+        conditions.append({"session_id": {"$eq": str(session_id)}})
+    if resume_id is not None:
+        conditions.append({"resume_id": {"$eq": int(resume_id)}})
+    if jd_id is not None:
+        conditions.append({"jd_id": {"$eq": int(jd_id)}})
+
+    if not conditions:
+        return None
+    if len(conditions) == 1:
+        return conditions[0]
+    return {"$and": conditions}
+
 
 # SAFE TEXT CONVERSION
 def _to_text(x):
@@ -34,7 +117,13 @@ def _to_text(x):
 
 
 # ── STORE RESUME ──────────────────────────────────────────────────────────────
-def store_resume_chunks(chunks):
+def store_resume_chunks(
+    chunks,
+    scope_id: str | None = None,
+    session_id: str | None = None,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+):
     global collection
     if not chunks:
         return
@@ -59,7 +148,15 @@ def store_resume_chunks(chunks):
             continue
 
         documents.append(text)
-        metadatas.append({"section": section})
+        metadatas.append(
+            _scope_metadata(
+                {"section": section, "doc_type": "resume_chunk"},
+                scope_id=scope_id,
+                session_id=session_id,
+                resume_id=resume_id,
+                jd_id=jd_id,
+            )
+        )
         ids.append(str(uuid.uuid4()))
 
     if not documents:
@@ -72,24 +169,40 @@ def store_resume_chunks(chunks):
         metadatas=metadatas,
         ids=ids,
     )
-    print(f"[vector_store] Stored {len(documents)} resume chunks with section metadata")
+    print(f"[vector_store] Stored {len(documents)} resume chunks with scoped metadata")
 
 
-# ── QUERY RESUME with optional section filter ─────────────────────────────────
-def query_resume_top_k(query, k=25, section_filter=None):
+# ── QUERY RESUME with optional section & scope filter ─────────────────────────
+def query_resume_top_k(
+    query,
+    k=25,
+    section_filter=None,
+    scope_id: str | None = None,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+    include_all_scopes: bool = False,
+):
     global collection
     if not query:
         return []
 
     query_embedding = embed_single(str(query))
 
-    where = None
+    clauses = [{"doc_type": {"$eq": "resume_chunk"}}]
     if section_filter:
         sections = [s.strip() for s in section_filter.split(",") if s.strip()]
         if len(sections) == 1:
-            where = {"section": {"$eq": sections[0]}}
+            clauses.append({"section": {"$eq": sections[0]}})
         elif len(sections) > 1:
-            where = {"section": {"$in": sections}}
+            clauses.append({"section": {"$in": sections}})
+
+    where = _build_where(
+        clauses,
+        scope_id=scope_id,
+        resume_id=resume_id,
+        jd_id=jd_id,
+        use_active_scope=not include_all_scopes,
+    )
 
     try:
         if where:
@@ -106,26 +219,14 @@ def query_resume_top_k(query, k=25, section_filter=None):
                 include=["documents", "metadatas", "distances"],
             )
     except chromadb.errors.NotFoundError:
-        # collection record was deleted from DB; recreate and retry once
         collection = client.get_or_create_collection("resume")
-        if where:
-            results = collection.query(
-                query_embeddings=[query_embedding],
-                n_results=k,
-                where=where,
-                include=["documents", "metadatas", "distances"],
-            )
-        else:
-            results = collection.query(
-                query_embeddings=[query_embedding],
-                n_results=k,
-                include=["documents", "metadatas", "distances"],
-            )
+        return []
     except Exception:
         return []
 
     docs = results.get("documents", [[]])
     metas = results.get("metadatas", [[]])
+    dists = results.get("distances", [[]])
     if not docs or not docs[0]:
         return []
 
@@ -134,9 +235,16 @@ def query_resume_top_k(query, k=25, section_filter=None):
         meta = metas[0][i] if metas and metas[0] else {}
         if meta is None:
             meta = {}
+        dist = dists[0][i] if dists and dists[0] and i < len(dists[0]) else 0.0
+        sim = max(0.0, round(1.0 - float(dist), 4))
         out.append({
             "content": d,
             "section": meta.get("section", "unknown"),
+            "similarity_score": sim,
+            "resume_id": meta.get("resume_id"),
+            "jd_id": meta.get("jd_id"),
+            "session_id": meta.get("session_id"),
+            "scope_id": meta.get("scope_id"),
         })
     return out
 
@@ -1025,9 +1133,21 @@ def parse_jd_requirements_from_text(jd_text: str) -> list[str]:
     return final_skills
 
 
-def get_jd_only_requirements(jd_text=None):
+def get_jd_only_requirements(
+    jd_text=None,
+    scope_id: str | None = None,
+    jd_id: int | None = None,
+):
+    where = _build_where(
+        [{"doc_type": {"$eq": "jd_requirement"}}],
+        scope_id=scope_id,
+        jd_id=jd_id,
+    )
     try:
-        data = jd_collection.get(include=["documents"])
+        data = jd_collection.get(where=where, include=["documents"]) if where else jd_collection.get(
+            where={"doc_type": {"$eq": "jd_requirement"}},
+            include=["documents"],
+        )
         docs = data.get("documents") or []
         out = []
         for d in docs:
@@ -1047,7 +1167,15 @@ def get_jd_only_requirements(jd_text=None):
 
 
 # STORE JD REQUIREMENTS
-def store_jd_requirements_tagged(jd_items=None, resume_items=None, title=None):
+def store_jd_requirements_tagged(
+    jd_items=None,
+    resume_items=None,
+    title=None,
+    scope_id: str | None = None,
+    session_id: str | None = None,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+):
     global jd_collection
     if not jd_items:
         return
@@ -1058,16 +1186,98 @@ def store_jd_requirements_tagged(jd_items=None, resume_items=None, title=None):
     if not processed:
         return
 
+    base_meta = {"doc_type": "jd_requirement"}
+    if title:
+        base_meta["job_title"] = str(title)
+    metadatas = [
+        _scope_metadata(
+            base_meta,
+            scope_id=scope_id,
+            session_id=session_id,
+            resume_id=resume_id,
+            jd_id=jd_id,
+        )
+        for _ in processed
+    ]
+
     embeddings = embed_texts(processed)
     jd_collection.add(
         documents=processed,
         embeddings=embeddings,
+        metadatas=metadatas,
         ids=[str(uuid.uuid4()) for _ in processed],
     )
-    print(f"[vector_store] Stored {len(processed)} JD requirements")
+    print(f"[vector_store] Stored {len(processed)} scoped JD requirements")
 
 
-# CLEAR DB
+def tag_scope_metadata(
+    scope_id: str,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+    session_id: str | None = None,
+):
+    """Backfill resume_id / jd_id / session_id onto all ChromaDB docs in a scope."""
+    if not scope_id:
+        return
+    for target in (collection, jd_collection):
+        try:
+            data = target.get(where={"scope_id": {"$eq": str(scope_id)}}, include=["metadatas"])
+            ids = data.get("ids") or []
+            metas = data.get("metadatas") or []
+            if not ids:
+                continue
+            updated_metas = []
+            for m in metas:
+                meta = dict(m or {})
+                if resume_id is not None:
+                    meta["resume_id"] = int(resume_id)
+                if jd_id is not None:
+                    meta["jd_id"] = int(jd_id)
+                if session_id is not None:
+                    meta["session_id"] = str(session_id)
+                updated_metas.append(meta)
+            target.update(ids=ids, metadatas=updated_metas)
+        except Exception as exc:
+            print(f"[vector_store] Warning: tag_scope_metadata failed: {exc}")
+
+
+def clear_scope(scope_id: str):
+    """Delete vectors belonging only to the specified scope_id."""
+    if not scope_id:
+        return
+    for target in (collection, jd_collection):
+        try:
+            target.delete(where={"scope_id": {"$eq": str(scope_id)}})
+        except Exception:
+            pass
+
+
+def delete_job_vectors(jd_id: int):
+    """Delete vectors associated with a deleted JobDescription."""
+    for target in (collection, jd_collection):
+        try:
+            target.delete(where={"jd_id": {"$eq": int(jd_id)}})
+        except Exception:
+            pass
+
+
+def search_historical_resumes(
+    query: str,
+    jd_id: int | None = None,
+    resume_id: int | None = None,
+    k: int = 10,
+):
+    """Search across all stored historical candidate resume chunks without scope isolation."""
+    return query_resume_top_k(
+        query=query,
+        k=k,
+        resume_id=resume_id,
+        jd_id=jd_id,
+        include_all_scopes=True,
+    )
+
+
+# CLEAR DB (legacy helper for standalone CLI/Streamlit scripts; never called in API routes)
 def clear_collections():
     global collection, jd_collection
 
@@ -1085,23 +1295,45 @@ def clear_collections():
 
 
 # ── Unified query_resume wrapper ──────────────────────────────────────────────
-def query_resume(query=None, k=25, query_text=None, n_results=None, section_filter=None):
+def query_resume(
+    query=None,
+    k=25,
+    query_text=None,
+    n_results=None,
+    section_filter=None,
+    scope_id: str | None = None,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+):
     final_query = query_text or query
     if not final_query:
         return []
     final_k = n_results or k or 25
-    return query_resume_top_k(final_query, k=final_k, section_filter=section_filter)
+    return query_resume_top_k(
+        final_query,
+        k=final_k,
+        section_filter=section_filter,
+        scope_id=scope_id,
+        resume_id=resume_id,
+        jd_id=jd_id,
+    )
 
 
-def query_jd(query, k=10):
+def query_jd(query, k=10, scope_id: str | None = None, jd_id: int | None = None):
     global jd_collection
     if not query:
         return []
     query_embedding = embed_single(str(query))
+    where = _build_where(
+        [{"doc_type": {"$eq": "jd_requirement"}}],
+        scope_id=scope_id,
+        jd_id=jd_id,
+    )
     try:
         results = jd_collection.query(
             query_embeddings=[query_embedding],
             n_results=k,
+            where=where,
             include=["documents"],
         )
         docs = results.get("documents", [[]])
@@ -1110,32 +1342,29 @@ def query_jd(query, k=10):
         return [{"requirement": d} for d in docs[0]]
     except chromadb.errors.NotFoundError:
         jd_collection = client.get_or_create_collection("jd_requirements")
-        try:
-            results = jd_collection.query(
-                query_embeddings=[query_embedding],
-                n_results=k,
-                include=["documents"],
-            )
-            docs = results.get("documents", [[]])
-            if not docs or not docs[0]:
-                return []
-            return [{"requirement": d} for d in docs[0]]
-        except Exception:
-            return []
+        return []
     except Exception:
         return []
 
 
-def get_all_jd_requirements(jd_text=None):
-    return get_jd_only_requirements(jd_text)
+def get_all_jd_requirements(jd_text=None, scope_id: str | None = None, jd_id: int | None = None):
+    return get_jd_only_requirements(jd_text, scope_id=scope_id, jd_id=jd_id)
 
 
-def store_skills(skills: list[str], collection_name: str = "resume"):
+def store_skills(
+    skills: list[str],
+    collection_name: str = "resume",
+    scope_id: str | None = None,
+    session_id: str | None = None,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+):
     """
-    Store extracted skills/requirements as individual documents.
+    Store extracted skills/requirements as individual scoped documents.
     """
     global collection, jd_collection
-    target = collection if collection_name == "resume" else jd_collection
+    is_resume = collection_name == "resume"
+    target = collection if is_resume else jd_collection
 
     if not skills:
         return
@@ -1145,26 +1374,48 @@ def store_skills(skills: list[str], collection_name: str = "resume"):
         return
 
     embeddings = embed_texts(skills)
-    
+    meta = _scope_metadata(
+        {
+            "section": "skills" if is_resume else "jd_requirements",
+            "doc_type": "resume_skill" if is_resume else "jd_skill",
+        },
+        scope_id=scope_id,
+        session_id=session_id,
+        resume_id=resume_id,
+        jd_id=jd_id,
+    )
+
     target.add(
         documents=skills,
         embeddings=embeddings,
-        metadatas=[{"section": "skills" if collection_name == "resume" else "jd_requirements"}] * len(skills),
+        metadatas=[dict(meta) for _ in skills],
         ids=[str(uuid.uuid4()) for _ in skills]
     )
-    print(f"[vector_store] Stored {len(skills)} items into '{collection_name}' collection")
+    print(f"[vector_store] Stored {len(skills)} scoped items into '{collection_name}' collection")
 
 
-def get_skills(collection_name="resume"):
+def get_skills(
+    collection_name="resume",
+    scope_id: str | None = None,
+    resume_id: int | None = None,
+    jd_id: int | None = None,
+):
     """
-    Retrieve all unique documents (skills/requirements) from the specified collection.
+    Retrieve unique skill documents for the active/specified scope from the collection.
     """
     global collection, jd_collection
-    target = collection if collection_name == "resume" else jd_collection
+    is_resume = collection_name == "resume"
+    target = collection if is_resume else jd_collection
+    doc_type = "resume_skill" if is_resume else "jd_skill"
+    where = _build_where(
+        [{"doc_type": {"$eq": doc_type}}],
+        scope_id=scope_id,
+        resume_id=resume_id,
+        jd_id=jd_id,
+    )
     try:
-        data = target.get(include=["documents"])
+        data = target.get(where=where, include=["documents"])
         docs = data.get("documents") or []
-        # Filter out None and deduplicate
         unique_skills = list(dict.fromkeys([str(d).strip() for d in docs if d]))
         return unique_skills
     except Exception as e:
