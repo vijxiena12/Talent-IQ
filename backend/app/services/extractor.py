@@ -276,25 +276,6 @@ def normalize_text(text: str) -> str:
     return text
 
 
-def extract_dynamic_skills(text: str) -> List[str]:
-    normalized = normalize_text(text)
-    found = set()
-
-    for pattern, replacement in DYNAMIC_SKILL_PATTERNS:
-        matches = re.findall(pattern, normalized, re.I)
-        for match in matches:
-            if isinstance(match, tuple):
-                match = match[0]
-            match = match.lower().strip()
-            if replacement:
-                match = replacement
-            match = normalize_text(match)
-            if match:
-                found.add(match)
-
-    return sorted(found)
-
-
 def clean_resume_skill(skill: str) -> str | None:
     """Clean resume skill by removing junk starters, long phrases, and non-technical terms."""
     skill = skill.lower().strip()

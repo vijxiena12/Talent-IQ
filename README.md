@@ -46,18 +46,16 @@ TalentIQ/
 │   ├── src/
 │   │   ├── components/
 │   │   │   ├── auth/             # Auth layout & illustrations
-│   │   │   ├── hero/             # Landing page sections
 │   │   │   ├── interview/        # Webcam proctoring stream (ProctorStream.tsx)
 │   │   │   ├── layout/           # AppSidebar, SketchyDashboardLayout, ProtectedRoute
 │   │   │   └── ui/               # Reusable UI primitives
 │   │   ├── hooks/
 │   │   ├── lib/                  # Axios API client & utilities
-│   │   ├── pages/
-│   │   │   ├── auth/             # Login & Signup
-│   │   │   ├── candidate/        # IndividualDashboard, Profile, AssessmentSuite
-│   │   │   ├── recruiter/        # RecruiterDashboard, JobOpenings, Resumes, Analytics, AIInsights, Screening
-│   │   │   └── common/           # Dashboard router, Preview, Settings
-│   │   └── legacy/               # Archived v1 JSX pages/components (unreferenced by TS app)
+│   │   └── pages/
+│   │       ├── auth/             # Login & Signup
+│   │       ├── candidate/        # IndividualDashboard, Profile, AssessmentSuite
+│   │       ├── recruiter/        # RecruiterDashboard, JobOpenings, Resumes, Analytics, AIInsights, Screening
+│   │       └── common/           # Dashboard router, Preview, Settings
 │   └── package.json
 │
 ├── backend/                      # FastAPI server & AI pipelines
@@ -71,8 +69,8 @@ TalentIQ/
 │   │   ├── db/                   # SQLAlchemy models, SQLite setup & scoring helpers
 │   │   ├── schemas/              # Pydantic models
 │   │   └── core/                 # Dependencies (per-session proctoring store) & logger
-│   ├── scripts/                  # CLI screener, Streamlit demo, resume import & smoke scripts
-│   ├── tests/                    # Unit & integration tests
+│   ├── scripts/                  # Resume import utility (`import_resume.py`)
+│   ├── tests/                    # Unit & integration tests (`unittest`)
 │   ├── fastapi_app.py            # Root entrypoint shim (`uvicorn fastapi_app:app`)
 │   ├── requirements.txt
 │   └── run.bat
