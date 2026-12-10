@@ -320,9 +320,9 @@ def submit_assessment(req: AssessmentSubmitRequest):
         update_session(req.session_id, "mock_interview_feedback", mock_interview_feedback)
         update_session(req.session_id, "dsa_feedback", req.dsa_feedback)
 
-    # Get behavior summary from rules engine (active session)
-    _, _, _, rules_obj = get_detectors()
-    behavior_summary = rules_obj.get_behavior_summary()
+    # Get behavior summary from session-isolated rules engine (active session)
+    _, _, _, rules_obj = get_detectors(req.session_id)
+    behavior_summary = (session.get("behavior_summary") if session else None) or rules_obj.get_behavior_summary()
 
     assessment = create_assessment(
         resume_id=req.resume_id or 1,

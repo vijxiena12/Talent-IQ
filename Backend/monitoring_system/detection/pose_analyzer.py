@@ -34,7 +34,7 @@ class PoseAnalyzer:
         self.total_frames = 0
         self.confidence_history = []
         
-    def analyze_pose(self, frame):
+    def analyze_pose(self, frame, session_state: dict | None = None):
         """Analyze body posture and movement for confidence assessment."""
         if not self.initialized:
             return self._default_result()
@@ -48,7 +48,12 @@ class PoseAnalyzer:
             return self._default_result()
         
         landmarks = results.pose_landmarks[0]
-        self.total_frames += 1
+        if session_state is None:
+            self.total_frames += 1
+            prev_landmarks = self.prev_landmarks
+        else:
+            session_state["total_frames"] = session_state.get("total_frames", 0) + 1
+            prev_landmarks = session_state.get("prev_landmarks")
         
         result = {
             "posture_score": self._calculate_posture_score(landmarks),
@@ -64,23 +69,30 @@ class PoseAnalyzer:
         result.update(posture)
         
         # Fidgeting detection
-        if self.prev_landmarks:
-            movement = self._calculate_movement(landmarks, self.prev_landmarks)
+        if prev_landmarks:
+            movement = self._calculate_movement(landmarks, prev_landmarks)
             if movement > 0.02:
-                self.fidget_frames += 1
+                if session_state is None:
+                    self.fidget_frames += 1
+                else:
+                    session_state["fidget_frames"] = session_state.get("fidget_frames", 0) + 1
                 result["fidgeting_detected"] = True
                 result["body_language_cues"].append("excessive_movement")
         
-        self.prev_landmarks = landmarks
+        if session_state is None:
+            self.prev_landmarks = landmarks
+        else:
+            session_state["prev_landmarks"] = landmarks
         
         # Calculate overall confidence
         confidence = self._calculate_confidence(result)
         result["confidence_level"] = confidence
         result["confidence_score"] = confidence
         
-        self.confidence_history.append(confidence)
-        if len(self.confidence_history) > 30:
-            self.confidence_history.pop(0)
+        if session_state is None:
+            self.confidence_history.append(confidence)
+            if len(self.confidence_history) > 30:
+                self.confidence_history.pop(0)
         
         return result
     

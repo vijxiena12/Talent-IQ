@@ -9,7 +9,7 @@ from pathlib import Path
 
 from database import SessionLocal, User, create_resume, Resume
 from api_utils import create_session, get_session, update_session, decode_base64_frame, log_integrity_event
-from dependencies import get_detectors
+from dependencies import get_detectors, get_session_proctor_lock
 from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
 from extractor import extract_resume, extract_skills
 from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
@@ -223,43 +223,44 @@ def proctor(req: ProctorRequest):
     if frame is None:
         return {"status": "Error", "message": "Invalid frame"}
     
-    yolo_obj, face_obj, pose_obj, rules_obj = get_detectors()
-    
-    yolo_dets = yolo_obj.detect(frame)
-    face_results = face_obj.process(frame)
-    pose_results = pose_obj.analyze_pose(frame)
-    stats = rules_obj.analyze(yolo_dets, face_results, pose_results)
-    
-    if stats["status"] != "Normal":
-        last_log = session["integrity"][-1] if session["integrity"] else None
-        last_log_time = session.get("last_log_time", 0)
-        if not last_log or last_log["status"] != stats["status"] or (time.time() - last_log_time > 5):
+    yolo_obj, face_obj, pose_obj, rules_obj = get_detectors(req.session_id)
+    session_lock = get_session_proctor_lock(req.session_id)
+
+    with session_lock:
+        yolo_dets = yolo_obj.detect(frame)
+        face_results = face_obj.process(frame)
+        pose_results = pose_obj.analyze_pose(frame, session_state=rules_obj.pose_state)
+        stats = rules_obj.analyze(yolo_dets, face_results, pose_results)
+
+        for ev in stats.get("new_events", []):
             log_integrity_event(
                 req.session_id,
                 stats["status"],
-                stats["alerts"][-1] if stats["alerts"] else "Suspicious behavior",
-                score_increment=5
+                ev["message"],
+                score_increment=ev["score_increment"],
             )
+
+        if stats.get("new_events"):
             update_session(req.session_id, "last_log_time", time.time())
-            # Refresh session to get updated integrity/suspicion values
             session = get_session(req.session_id)
-    
-    # Store behavior data for report
-    behavior_data = session.get("behavior_data", [])
-    behavior_data.append({
-        "timestamp": time.time(),
-        "confidence": stats["behavior"]["confidence_level"],
-        "posture": stats["behavior"]["posture_score"],
-        "fidgeting": stats["behavior"]["fidgeting_rate"],
-        "eye_contact": stats.get("eye_contact_pct", 0)
-    })
-    update_session(req.session_id, "behavior_data", behavior_data)
-    
+
+        # Store behavior data and summary for report
+        behavior_data = session.get("behavior_data", [])
+        behavior_data.append({
+            "timestamp": time.time(),
+            "confidence": stats["behavior"]["confidence_level"],
+            "posture": stats["behavior"]["posture_score"],
+            "fidgeting": stats["behavior"]["fidgeting_rate"],
+            "eye_contact": stats.get("eye_contact_pct", 0),
+        })
+        update_session(req.session_id, "behavior_data", behavior_data)
+        update_session(req.session_id, "behavior_summary", rules_obj.get_behavior_summary())
+
     return {
         "status": stats["status"],
         "suspicion_score": session["suspicion_score"],
         "alerts": stats["alerts"],
-        "behavior": stats["behavior"]
+        "behavior": stats["behavior"],
     }
 
 @router.get("/results/{session_id}")
@@ -269,9 +270,9 @@ def get_results(session_id: str):
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    # Get behavior summary from rules engine
-    _, _, _, rules_obj = get_detectors()
-    behavior_summary = rules_obj.get_behavior_summary()
+    # Get behavior summary from session-isolated rules engine (or persisted session summary)
+    _, _, _, rules_obj = get_detectors(session_id)
+    behavior_summary = session.get("behavior_summary") or rules_obj.get_behavior_summary()
 
     screener = session.get("screener")
     if not screener or not isinstance(screener, dict) or "ats_result" not in screener:
