@@ -136,7 +136,7 @@ export default function Settings() {
         }
 
         // Call change password API
-        await api.post(`/user/change-password?user_id=${profile.user_id}`, {
+        await api.post(`/user/change-password`, {
           current_password: currentPassword,
           new_password: newPassword
         })
@@ -163,7 +163,7 @@ export default function Settings() {
         experience_years: Number(experienceYears)
       }
 
-      await api.put(`/user/profile?user_id=${profile.user_id}`, updateData)
+      await api.put(`/user/profile`, updateData)
 
       // 3. Local notification storage
       localStorage.setItem("notification_prefs", JSON.stringify({

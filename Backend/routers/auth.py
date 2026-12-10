@@ -1,15 +1,22 @@
-from fastapi import APIRouter, HTTPException, Header, Query
+from fastapi import APIRouter, HTTPException, Header, Query, Depends
 from pydantic import BaseModel
 from typing import List, Optional
-from database import create_user, authenticate_user, get_or_create_google_user, update_user_profile, SessionLocal, User, Assessment, Resume
+from database import create_user, authenticate_user, update_user_profile, SessionLocal, User, Assessment, Resume
 from logger import logger
 import base64
 import json
 import hmac
 import hashlib
+import os
+import secrets
 import time
 
-SECRET_KEY = "talentiq-secret-key-jwt-secure-auth"
+_env_secret = os.getenv("TALENTIQ_JWT_SECRET") or os.getenv("JWT_SECRET")
+if not _env_secret:
+    logger.warning("TALENTIQ_JWT_SECRET / JWT_SECRET not set; generating ephemeral signing key for this process.")
+    _env_secret = secrets.token_urlsafe(32)
+SECRET_KEY = _env_secret
+ALLOWED_ROLES = {"INDIVIDUAL", "RECRUITER"}
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 user_router = APIRouter(prefix="/api/user", tags=["user"])
@@ -51,28 +58,53 @@ def decode_jwt_token(token: str) -> Optional[dict]:
             
         payload_bytes = base64url_decode(payload_b64)
         payload = json.loads(payload_bytes.decode('utf-8'))
+        exp = payload.get("exp")
+        if not isinstance(exp, (int, float)) or time.time() > float(exp):
+            return None
         return payload
     except Exception:
         return None
 
-def resolve_user_id(user_id: Optional[int] = Query(None), authorization: Optional[str] = Header(None)) -> int:
-    if user_id is not None:
-        return user_id
-    if authorization:
-        try:
-            parts = authorization.split(" ")
-            if len(parts) == 2 and parts[0].lower() == "bearer":
-                token = parts[1]
-                payload = decode_jwt_token(token)
-                if payload and "user_id" in payload:
-                    return int(payload["user_id"])
-                if token.startswith("demo-token-"):
-                    return int(token.replace("demo-token-", ""))
-                elif token.startswith("google-token-"):
-                    return int(token.replace("google-token-", ""))
-        except Exception:
-            pass
-    raise HTTPException(status_code=401, detail="User authentication failed. Missing user_id or valid authorization token.")
+
+def _extract_bearer_token(authorization: Optional[str]) -> str:
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    parts = authorization.split(" ")
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise HTTPException(status_code=401, detail="Invalid authorization header.")
+    return parts[1].strip()
+
+
+def get_current_user(authorization: Optional[str] = Header(None)) -> User:
+    token = _extract_bearer_token(authorization)
+    payload = decode_jwt_token(token)
+    if not payload or "user_id" not in payload:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+    try:
+        user_id = int(payload["user_id"])
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid token subject.")
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        db.expunge(user)
+        return user
+    finally:
+        db.close()
+
+
+def require_recruiter(current_user: User = Depends(get_current_user)) -> User:
+    if (current_user.role or "").upper() != "RECRUITER":
+        raise HTTPException(status_code=403, detail="Recruiter access required.")
+    return current_user
+
+
+def resolve_user_id(authorization: Optional[str] = Header(None)) -> int:
+    user = get_current_user(authorization)
+    return user.id
 
 class RegisterRequest(BaseModel):
     email: str
@@ -104,9 +136,12 @@ class ChangePasswordRequest(BaseModel):
 @router.post("/register")
 def register(req: RegisterRequest):
     logger.info(f"Registering new user: {req.email}")
+    role = (req.role or "").upper().strip()
+    if role not in ALLOWED_ROLES:
+        raise HTTPException(status_code=400, detail="Invalid role. Must be INDIVIDUAL or RECRUITER.")
     try:
         full_name = req.full_name or req.name
-        user = create_user(req.email, req.password, req.role, full_name=full_name)
+        user = create_user(req.email, req.password, role, full_name=full_name)
         payload = {"user_id": user.id, "email": user.email, "role": user.role, "exp": int(time.time()) + 86400 * 30}
         token = create_jwt_token(payload)
         return {"id": user.id, "email": user.email, "role": user.role, "token": token}
@@ -128,27 +163,19 @@ def login(req: LoginRequest):
     return {"id": user.id, "email": user.email, "role": user.role, "token": token}
 
 @router.get("/me")
-def get_me(authorization: Optional[str] = Header(None)):
-    try:
-        user_id = resolve_user_id(None, authorization)
-    except Exception:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    db = SessionLocal()
-    try:
-        user = db.query(User).filter(User.id == user_id).first()
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-        return {"id": user.id, "email": user.email, "role": user.role, "full_name": user.full_name}
-    finally:
-        db.close()
+def get_me(current_user: User = Depends(get_current_user)):
+    return {"id": current_user.id, "email": current_user.email, "role": current_user.role, "full_name": current_user.full_name}
 
 @router.post("/google")
 def google_auth(req: GoogleAuthRequest):
-    logger.info(f"Google auth for: {req.email}")
-    user = get_or_create_google_user(req.email)
-    return {"id": user.id, "email": user.email, "role": user.role, "token": f"google-token-{user.id}"}
+    raise HTTPException(
+        status_code=501,
+        detail="Google OAuth login is disabled because ID-token verification is not configured. Use email/password."
+    )
+
 @user_router.put("/profile")
-def update_profile_endpoint(req: UserUpdate, user_id: int):
+def update_profile_endpoint(req: UserUpdate, current_user: User = Depends(get_current_user)):
+    user_id = current_user.id
     logger.info(f"Updating profile for user_id: {user_id}")
     try:
         # Check if email is already in use by another user
@@ -181,7 +208,8 @@ def update_profile_endpoint(req: UserUpdate, user_id: int):
         raise HTTPException(status_code=500, detail=str(e))
 
 @user_router.post("/change-password")
-def change_password_endpoint(req: ChangePasswordRequest, user_id: int):
+def change_password_endpoint(req: ChangePasswordRequest, current_user: User = Depends(get_current_user)):
+    user_id = current_user.id
     logger.info(f"Changing password for user_id: {user_id}")
     db = SessionLocal()
     try:
@@ -205,36 +233,10 @@ def change_password_endpoint(req: ChangePasswordRequest, user_id: int):
         db.close()
 
 @user_router.get("/dashboard")
-def get_user_dashboard(authorization: Optional[str] = Header(None), user_id: Optional[int] = Query(None)):
+def get_user_dashboard(current_user: User = Depends(get_current_user)):
     db = SessionLocal()
     try:
-        resolved_id = None
-        try:
-            resolved_id = resolve_user_id(user_id, authorization)
-        except Exception:
-            pass
-            
-        if not resolved_id:
-            return {
-                "profile": {
-                    "user_id": 0,
-                    "email": "demo@example.com",
-                    "role": "INDIVIDUAL",
-                    "full_name": "Demo Candidate",
-                    "total_assessments": 0,
-                    "average_score": 0
-                },
-                "history": [],
-                "suggestions": {
-                    "suggestions": [
-                        "Upload your resume and compare it with a job description.",
-                        "Get tailored advice on skills and format improvements.",
-                        "Boost ATS compatibility with clear resume structure."
-                    ]
-                },
-                "dashboard_state": None
-            }
-            
+        resolved_id = current_user.id
         user = db.query(User).filter(User.id == resolved_id).first()
         if not user:
             raise HTTPException(status_code=404, detail="User not found")

@@ -171,13 +171,7 @@ def get_or_create_google_user(email: str) -> User:
     try:
         user = db.query(User).filter(User.email == email).first()
         if not user:
-            # Specific mappings requested by user
-            role = "INDIVIDUAL" # Default
-            if email == "moksh8600.beaift24@chitkara.edu.in":
-                role = "RECRUITER"
-            elif email == "mokshkulshrestha@gmail.com":
-                role = "INDIVIDUAL"
-            
+            role = "INDIVIDUAL"
             # For Google users, we don't need a real password hash
             user = User(email=email, password_hash="GOOGLE_OAUTH_ACCOUNT", role=role)
             db.add(user)
@@ -321,20 +315,77 @@ def get_resumes_by_jd(jd_id: int) -> list:
         db.close()
 
 
-def create_assessment(resume_id: int, individual_id: int, mcq_score: float, dsa_code: str, dsa_feedback: dict, integrity_score: float, behavior_summary: dict = None, interview_feedback: dict = None) -> Assessment:
+def compute_dsa_score(dsa_feedback: Optional[dict]) -> float:
+    """Compute 0-100 DSA coding score from execution test results."""
+    if not dsa_feedback or not isinstance(dsa_feedback, dict):
+        return 0.0
+    if dsa_feedback.get("not_run"):
+        return 0.0
+    test_results = dsa_feedback.get("test_results")
+    if isinstance(test_results, list) and len(test_results) > 0:
+        passed = sum(1 for tr in test_results if isinstance(tr, dict) and tr.get("passed"))
+        return round((passed / len(test_results)) * 100.0, 1)
+    if dsa_feedback.get("all_passed") is True:
+        return 100.0
+    return 100.0 if dsa_feedback.get("success") is True and "error" not in dsa_feedback and not dsa_feedback.get("not_run") else 0.0
+
+
+def compute_technical_score(
+    mcq_score: float,
+    dsa_score: float,
+    interview_score: Optional[float] = None,
+    has_interview: bool = False,
+) -> float:
+    """Compute technical composite score (0-100), kept separate from integrity_score."""
+    mcq = max(0.0, min(100.0, float(mcq_score or 0.0)))
+    dsa = max(0.0, min(100.0, float(dsa_score or 0.0)))
+    if has_interview and interview_score is not None:
+        interview = max(0.0, min(100.0, float(interview_score)))
+        return round((mcq * 0.35) + (dsa * 0.40) + (interview * 0.25), 1)
+    return round((mcq * 0.45) + (dsa * 0.55), 1)
+
+
+def create_assessment(
+    resume_id: int,
+    individual_id: int,
+    mcq_score: float,
+    dsa_code: str,
+    dsa_feedback: dict,
+    integrity_score: float,
+    behavior_summary: dict = None,
+    interview_feedback: dict = None,
+    overall_score: Optional[float] = None,
+) -> Assessment:
     db = SessionLocal()
     try:
-        overall = (mcq_score * 0.5) + (integrity_score * 0.5)
+        dsa_payload = dict(dsa_feedback or {})
+        dsa_score = compute_dsa_score(dsa_payload)
+        dsa_payload["score"] = dsa_score
+
+        interview_payload = dict(interview_feedback or {})
+        has_interview = bool(interview_payload and "interview_score" in interview_payload)
+        interview_score = interview_payload.get("interview_score")
+
+        if overall_score is None:
+            overall = compute_technical_score(
+                mcq_score=mcq_score,
+                dsa_score=dsa_score,
+                interview_score=interview_score,
+                has_interview=has_interview,
+            )
+        else:
+            overall = round(float(overall_score), 1)
+
         assessment = Assessment(
             resume_id=resume_id,
             individual_id=individual_id,
-            mcq_score=mcq_score,
+            mcq_score=round(float(mcq_score), 1),
             dsa_code=dsa_code,
-            dsa_feedback=dsa_feedback,
-            integrity_score=integrity_score,
+            dsa_feedback=dsa_payload,
+            integrity_score=round(max(0.0, min(100.0, float(integrity_score))), 1),
             overall_score=overall,
             behavior_summary=behavior_summary or {},
-            interview_feedback=interview_feedback or {}
+            interview_feedback=interview_payload,
         )
         db.add(assessment)
         db.commit()

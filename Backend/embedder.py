@@ -1,3 +1,4 @@
+import threading
 from typing import List
 
 from sentence_transformers import SentenceTransformer
@@ -7,14 +8,17 @@ from sentence_transformers import SentenceTransformer
 MODEL_NAME = "all-MiniLM-L6-v2"
 
 _model: SentenceTransformer | None = None
+_model_lock = threading.Lock()
 
 
 def get_model() -> SentenceTransformer:
-    """Lazy-load the model once and reuse."""
+    """Lazy-load the model once in a thread-safe manner and reuse."""
     global _model
     if _model is None:
-        print(f"[embedder] Loading model: {MODEL_NAME}")
-        _model = SentenceTransformer(MODEL_NAME)
+        with _model_lock:
+            if _model is None:
+                print(f"[embedder] Loading model: {MODEL_NAME}")
+                _model = SentenceTransformer(MODEL_NAME)
     return _model
 
 

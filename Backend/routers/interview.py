@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 import tempfile
@@ -8,9 +8,10 @@ import traceback
 from pathlib import Path
 
 from database import SessionLocal, User, create_resume, Resume
+from routers.auth import get_current_user
 from api_utils import create_session, get_session, update_session, decode_base64_frame, log_integrity_event
-from dependencies import get_detectors
-from vector_store import store_resume_chunks, store_jd_requirements_tagged, clear_collections, store_skills
+from dependencies import get_detectors, get_session_proctor_lock, get_session_behavior_engine
+from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
 from extractor import extract_resume, extract_skills
 from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
 import agent_3_validator, agent_2_evaluator, agent_1_interviewer, agent_4_assessor
@@ -41,10 +42,13 @@ async def screen(
     resume: UploadFile = File(...),
     jd_text: str = Form(...),
     job_title: str = Form("Target Role"),
-    candidate_email: str = Form("candidate@demo.ai")
+    candidate_email: Optional[str] = Form(None),
+    current_user: User = Depends(get_current_user),
 ):
-    logger.info(f"Screening candidate {candidate_email} for role '{job_title}'")
+    effective_email = current_user.email
+    logger.info(f"Screening candidate {effective_email} for role '{job_title}'")
     session_id = create_session()
+    update_session(session_id, "user_id", current_user.id)
     
     # Save file persistently
     import time
@@ -61,30 +65,30 @@ async def screen(
     success = False
     
     try:
-        clear_collections()
-        chunks = extract_resume(tmp_path)
-        store_resume_chunks(chunks)
-        jd_items = _extract_jd_requirements(jd_text)
-        resume_items = _extract_resume_skill_items(chunks)
+        with vector_scope(scope_id=session_id, session_id=session_id):
+            chunks = extract_resume(tmp_path)
+            store_resume_chunks(chunks)
+            jd_items = _extract_jd_requirements(job_text := jd_text)
+            resume_items = _extract_resume_skill_items(chunks)
 
-        # Extract structured skills from resume and JD
-        resume_skills = extract_skills(" ".join([c.content for c in chunks]))
-        jd_skills = jd_items
+            # Extract structured skills from resume and JD
+            resume_skills = extract_skills(" ".join([c.content for c in chunks]))
+            jd_skills = jd_items
+            
+            # Store skills in ChromaDB
+            store_skills(resume_skills, "resume")
+            store_skills(jd_skills, "jd")
+            
+            store_jd_requirements_tagged(jd_items, resume_items, job_title)
+            
+            ats = agent_3_validator.run(job_text)
+            evaluation = agent_2_evaluator.run(ats)
+            questions = agent_1_interviewer.run(ats, evaluation)
+            assessment = agent_4_assessor.generate_assessment(ats)
         
-        # Store skills in ChromaDB
-        store_skills(resume_skills, "resume")
-        store_skills(jd_skills, "jd")
-        
-        store_jd_requirements_tagged(jd_items, resume_items, job_title)
-        
-        ats = agent_3_validator.run(jd_text)
-        evaluation = agent_2_evaluator.run(ats)
-        questions = agent_1_interviewer.run(ats, evaluation)
-        assessment = agent_4_assessor.generate_assessment(ats)
-        
-        # Link to user if exists
+        # Link to authenticated user
         db_session = SessionLocal()
-        user = db_session.query(User).filter(User.email == candidate_email).first()
+        user = db_session.query(User).filter(User.id == current_user.id).first()
         
         # Generate profile_data to keep Candidate Profile updated
         import re
@@ -154,10 +158,10 @@ async def screen(
                 break
 
         profile_data = {
-            "name": user.full_name if (user and user.full_name) else candidate_email.split("@")[0].title(),
+            "name": user.full_name if (user and user.full_name) else effective_email.split("@")[0].title(),
             "title": job_title,
             "location": location,
-            "email": candidate_email,
+            "email": effective_email,
             "phone": phone,
             "summary": summary_text,
             "skills": resume_skills,
@@ -170,7 +174,7 @@ async def screen(
         if user:
             user.skills = list(sorted(set(resume_skills)))
             if not user.full_name:
-                user.full_name = candidate_email.split("@")[0].title()
+                user.full_name = effective_email.split("@")[0].title()
             if location and not user.location:
                 user.location = location
             db_session.commit()
@@ -187,12 +191,13 @@ async def screen(
         update_session(session_id, "screener", data)
         
         resume_obj = create_resume(
-            candidate_email=candidate_email,
+            candidate_email=effective_email,
             file_path=tmp_path,
             file_name=resume.filename,
             jd_id=None,
             analysis_data=data
         )
+        tag_scope_metadata(session_id, resume_id=resume_obj.id, session_id=session_id)
         db_session.close()
         
         logger.info(f"Screening completed. Session created: {session_id}")
@@ -213,64 +218,73 @@ class ProctorRequest(BaseModel):
     frame_b64: str
 
 @router.post("/proctor")
-def proctor(req: ProctorRequest):
+def proctor(req: ProctorRequest, current_user: User = Depends(get_current_user)):
     session = get_session(req.session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+    if session.get("user_id") is not None and session.get("user_id") != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to access this session")
     
     frame = decode_base64_frame(req.frame_b64)
     if frame is None:
         return {"status": "Error", "message": "Invalid frame"}
     
-    yolo_obj, face_obj, pose_obj, rules_obj = get_detectors()
-    
-    yolo_dets = yolo_obj.detect(frame)
-    face_results = face_obj.process(frame)
-    pose_results = pose_obj.analyze_pose(frame)
-    stats = rules_obj.analyze(yolo_dets, face_results, pose_results)
-    
-    if stats["status"] != "Normal":
-        last_log = session["integrity"][-1] if session["integrity"] else None
-        last_log_time = session.get("last_log_time", 0)
-        if not last_log or last_log["status"] != stats["status"] or (time.time() - last_log_time > 5):
+    yolo_obj, face_obj, pose_obj, rules_obj = get_detectors(req.session_id)
+    session_lock = get_session_proctor_lock(req.session_id)
+
+    with session_lock:
+        yolo_dets = yolo_obj.detect(frame)
+        face_results = face_obj.process(frame)
+        pose_results = pose_obj.analyze_pose(frame, session_state=rules_obj.pose_state)
+        stats = rules_obj.analyze(yolo_dets, face_results, pose_results)
+
+        for ev in stats.get("new_events", []):
             log_integrity_event(
                 req.session_id,
                 stats["status"],
-                stats["alerts"][-1] if stats["alerts"] else "Suspicious behavior",
-                score_increment=5
+                ev["message"],
+                score_increment=ev["score_increment"],
             )
+
+        if stats.get("new_events"):
             update_session(req.session_id, "last_log_time", time.time())
-            # Refresh session to get updated integrity/suspicion values
             session = get_session(req.session_id)
-    
-    # Store behavior data for report
-    behavior_data = session.get("behavior_data", [])
-    behavior_data.append({
-        "timestamp": time.time(),
-        "confidence": stats["behavior"]["confidence_level"],
-        "posture": stats["behavior"]["posture_score"],
-        "fidgeting": stats["behavior"]["fidgeting_rate"],
-        "eye_contact": stats.get("eye_contact_pct", 0)
-    })
-    update_session(req.session_id, "behavior_data", behavior_data)
-    
+
+        # Store behavior data and summary for report
+        behavior_data = session.get("behavior_data", [])
+        behavior_data.append({
+            "timestamp": time.time(),
+            "confidence": stats["behavior"]["confidence_level"],
+            "posture": stats["behavior"]["posture_score"],
+            "fidgeting": stats["behavior"]["fidgeting_rate"],
+            "eye_contact": stats.get("eye_contact_pct", 0),
+        })
+        update_session(req.session_id, "behavior_data", behavior_data)
+        update_session(req.session_id, "behavior_summary", rules_obj.get_behavior_summary())
+
     return {
         "status": stats["status"],
         "suspicion_score": session["suspicion_score"],
         "alerts": stats["alerts"],
-        "behavior": stats["behavior"]
+        "behavior": stats["behavior"],
     }
 
 @router.get("/results/{session_id}")
-def get_results(session_id: str):
+def get_results(session_id: str, current_user: User = Depends(get_current_user)):
     logger.info(f"Fetching results for session: {session_id}")
     session = get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+    if (
+        session.get("user_id") is not None
+        and session.get("user_id") != current_user.id
+        and (current_user.role or "").upper() != "RECRUITER"
+    ):
+        raise HTTPException(status_code=403, detail="Not authorized to view this session")
 
-    # Get behavior summary from rules engine
-    _, _, _, rules_obj = get_detectors()
-    behavior_summary = rules_obj.get_behavior_summary()
+    # Get behavior summary from session-isolated rules engine (or persisted session summary)
+    rules_obj = get_session_behavior_engine(session_id)
+    behavior_summary = session.get("behavior_summary") or rules_obj.get_behavior_summary()
 
     screener = session.get("screener")
     if not screener or not isinstance(screener, dict) or "ats_result" not in screener:
@@ -327,10 +341,18 @@ def get_results(session_id: str):
             }
         }
 
+    suspicion = float(session.get("suspicion_score") or 0.0)
+    default_integrity = round(max(0.0, min(100.0, 100.0 - suspicion)), 1)
+    scores = session.get("scores") or {
+        "integrity_score": default_integrity,
+    }
+
     return {
         "screener": screener,
         "integrity": session.get("integrity"),
-        "suspicion_score": session.get("suspicion_score"),
+        "suspicion_score": suspicion,
+        "integrity_score": scores.get("integrity_score", default_integrity),
+        "scores": scores,
         "behavior_summary": behavior_summary,
         "behavior_data": session.get("behavior_data", []),
         "mock_interview_feedback": session.get("mock_interview_feedback", {}),

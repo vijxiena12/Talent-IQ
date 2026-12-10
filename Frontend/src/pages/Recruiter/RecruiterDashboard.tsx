@@ -81,11 +81,9 @@ export default function RecruiterDashboard() {
   const fetchJobs = async () => {
     const userStr = localStorage.getItem("user")
     if (!userStr) return
-    const user = JSON.parse(userStr)
-    const userId = user.id
 
     try {
-      const res = await api.get(`/jobs?user_id=${userId}`)
+      const res = await api.get(`/jobs`)
       setJobs(res.data)
     } catch (err) {
       console.error(err)
@@ -103,15 +101,11 @@ export default function RecruiterDashboard() {
 
   const createJob = async () => {
     if (!newJobTitle || !newJobText) return
-    const userStr = localStorage.getItem("user")
-    if (!userStr) return
-    const user = JSON.parse(userStr)
-    const userId = user.id
 
     setLoading(true)
     try {
       const requirements = newJobRequirements.split("\n").filter(r => r.trim())
-      await api.post(`/jobs?user_id=${userId}`, {
+      await api.post(`/jobs`, {
         title: newJobTitle,
         raw_text: newJobText,
         requirements
@@ -129,14 +123,9 @@ export default function RecruiterDashboard() {
   }
 
   const deleteJob = async (jobId: number) => {
-    const userStr = localStorage.getItem("user")
-    if (!userStr) return
-    const user = JSON.parse(userStr)
-    const userId = user.id
-
     if (!window.confirm("Are you sure you want to delete this job opening? This will also delete all associated resumes and assessments.")) return
     try {
-      await api.delete(`/jobs/${jobId}?user_id=${userId}`)
+      await api.delete(`/jobs/${jobId}`)
       if (selectedJob?.id === jobId) setSelectedJob(null)
       fetchJobs()
     } catch (err) {

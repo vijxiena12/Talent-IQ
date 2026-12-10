@@ -3,13 +3,11 @@ import time
 class BehaviorEngine:
     def __init__(self):
         self.reset()
-        self.behavior_observations = []
-        self.confidence_scores = []
-        self.posture_scores = []
 
     def analyze(self, yolo_detections, face_data, pose_data=None):
         """Analyzes frame data to update session metrics, detect suspicious behavior, and track behavioral cues."""
         current_time = time.time()
+        frame_events = []
         results = {
             "eye_contact_pct": 0,
             "face_present": False,
@@ -17,6 +15,7 @@ class BehaviorEngine:
             "multiple_people": False,
             "status": "Normal",
             "alerts": [],
+            "new_events": [],
             "behavior": {
                 "confidence_level": "unknown",
                 "posture_score": 0,
@@ -25,23 +24,31 @@ class BehaviorEngine:
                 "leaning": "unknown"
             }
         }
-        
-        # 1. Phone Detection
+
+        def record_event(msg: str, inc: int):
+            added = self._add_log(msg, inc)
+            if added is not None:
+                frame_events.append(added)
+
+        # 1. Phone & Person Detection
         phone_count = sum(1 for d in yolo_detections if d['label'] == 'cell phone')
+        person_count = sum(1 for d in yolo_detections if d['label'] == 'person')
         results["phone_detected"] = phone_count > 0
         if results["phone_detected"]:
-            self._add_log("Phone usage detected", 40)
+            record_event("Phone usage detected", 40)
 
         # 2. Face Analytics
         num_faces = len(face_data)
         results["face_present"] = num_faces > 0
-        results["multiple_people"] = num_faces > 1
-        
+        results["multiple_people"] = num_faces > 1 or person_count > 1
+
+        has_pose = bool(pose_data and pose_data.get("confidence_level") not in (None, "unknown"))
+
         if num_faces == 0:
             if self.absence_start is None:
                 self.absence_start = current_time
             elif current_time - self.absence_start > 3.0: # 3s absence threshold
-                self._add_log("User not present", 30)
+                record_event("User not present", 30)
         else:
             self.absence_start = None
             # Extract analytics from primary face
@@ -55,13 +62,10 @@ class BehaviorEngine:
                 if self.looking_down_start is None:
                     self.looking_down_start = current_time
                 elif current_time - self.looking_down_start > 5.0:
-                    alert_msg = "Looking Away / Distracted"
-                    # Combine with phone for "High Confidence Cheating"
                     if results["phone_detected"]:
-                        alert_msg = "High Confidence Cheating (Phone + Down)"
-                        self._add_log(alert_msg, 50)
+                        record_event("High Confidence Cheating (Phone + Down)", 50)
                     else:
-                        self._add_log(alert_msg, 20)
+                        record_event("Looking Away / Distracted", 20)
             else:
                 self.looking_down_start = None
                 
@@ -70,12 +74,12 @@ class BehaviorEngine:
                 if self.gaze_away_start is None:
                     self.gaze_away_start = current_time
                 elif current_time - self.gaze_away_start > 5.0:
-                    self._add_log(f"Looking {pose} away", 15)
+                    record_event(f"Looking {pose} away", 15)
             else:
                 self.gaze_away_start = None
             
-            # 4.5 Face-based Confidence Fallback (if no pose data)
-            if not pose_data:
+            # 4.5 Face-based Confidence Fallback (when full body pose is not visible)
+            if not has_pose:
                 avg_eye = face["eye_contact_pct"]
                 direction = face["pose"]["direction"]
                 
@@ -88,8 +92,6 @@ class BehaviorEngine:
                 
                 self.confidence_scores.append(face_confidence)
                 results["behavior"]["confidence_level"] = face_confidence
-                # Estimate posture based on face position in frame
-                # If face is high, posture is likely good
                 face_y = face["landmarks"][1].y # nose y
                 if face_y < 0.4:
                     results["behavior"]["posture_score"] = 85
@@ -99,7 +101,7 @@ class BehaviorEngine:
                 self.posture_scores.append(results["behavior"]["posture_score"])
 
         # 5. Pose Analysis (Body Language & Confidence)
-        if pose_data:
+        if has_pose:
             self.total_frames_analyzed += 1
             results["behavior"]["confidence_level"] = pose_data.get("confidence_level", "unknown")
             results["behavior"]["posture_score"] = pose_data.get("posture_score", 0)
@@ -115,7 +117,7 @@ class BehaviorEngine:
                 self.fidgeting_detected_frames += 1
             
             # Log behavior observations periodically
-            if self.total_frames_analyzed % 10 == 0:
+            if self.total_frames_analyzed == 1 or self.total_frames_analyzed % 5 == 0:
                 observation = self._create_behavior_observation(pose_data)
                 if observation:
                     self.behavior_observations.append({
@@ -123,9 +125,9 @@ class BehaviorEngine:
                         "observation": observation
                     })
 
-        # 5. Multiple People Rule
-        if num_faces > 1:
-            self._add_log("Multiple people detected", 50)
+        # 6. Multiple People Rule
+        if results["multiple_people"]:
+            record_event("Multiple people detected", 50)
 
         # Determine overall status
         if self.suspicion_score > 60:
@@ -133,6 +135,8 @@ class BehaviorEngine:
         elif self.suspicion_score > 30:
             results["status"] = "Suspicious"
         
+        results["alerts"] = [ev["message"] for ev in frame_events]
+        results["new_events"] = frame_events
         results["suspicion_score"] = self.suspicion_score
         return results
 
@@ -140,13 +144,16 @@ class BehaviorEngine:
         """Adds a log and updates score with a 5s cooldown per message type."""
         now = time.time()
         if message not in self.last_log_time or now - self.last_log_time[message] > 5.0:
-            self.logs.append({
+            entry = {
                 "timestamp": time.strftime("%H:%M:%S"),
                 "message": message,
                 "score_increment": score_inc
-            })
+            }
+            self.logs.append(entry)
             self.suspicion_score = min(100, self.suspicion_score + score_inc)
             self.last_log_time[message] = now
+            return entry
+        return None
 
     def get_logs(self):
         return self.logs
@@ -232,3 +239,4 @@ class BehaviorEngine:
         self.fidgeting_detected_frames = 0
         self.total_frames_analyzed = 0
         self.eye_contact_scores = []
+        self.pose_state = {}

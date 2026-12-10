@@ -115,9 +115,9 @@ def run(ats_result: ATSResult, eval_result: EvaluationResult) -> InterviewQuesti
 
     model = _resolve_model()
     logger.info(f"Generating interview questions via {model}...")
-    raw = _ollama_generate(prompt, model)
 
     try:
+        raw = _ollama_generate(prompt, model)
         clean = raw.replace("```json", "").replace("```", "").strip()
         start = clean.find("{")
         end = clean.rfind("}") + 1
@@ -142,8 +142,8 @@ def run(ats_result: ATSResult, eval_result: EvaluationResult) -> InterviewQuesti
             scenario_based=scenario_based,
         )
 
-    except (json.JSONDecodeError, ValueError) as e:
-        logger.warning(f"Parse failed ({e}), using fallback questions")
+    except Exception as e:
+        logger.warning(f"LLM unavailable or parse failed ({e}), using fallback questions")
         matched = [m.requirement for m in ats_result.matching_skills[:3]]
         missing = [m.requirement for m in ats_result.missing_skills[:3]]
         return InterviewQuestions(

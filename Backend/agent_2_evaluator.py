@@ -101,9 +101,9 @@ def run(ats_result: ATSResult) -> EvaluationResult:
 
     model = _resolve_model()
     logger.info(f"Calling {model} via Ollama...")
-    raw_response = _ollama_generate(prompt, model)
 
     try:
+        raw_response = _ollama_generate(prompt, model)
         clean = raw_response.replace("```json", "").replace("```", "").strip()
         start = clean.find("{")
         end = clean.rfind("}") + 1
@@ -131,8 +131,8 @@ def run(ats_result: ATSResult) -> EvaluationResult:
             overall_fit=fit,
         )
 
-    except (json.JSONDecodeError, ValueError) as e:
-        logger.warning(f"Parse failed ({e}), using ATS-based fallback")
+    except Exception as e:
+        logger.warning(f"LLM unavailable or parse failed ({e}), using ATS-based fallback")
         fit = "strong" if ats_result.ats_score >= 65 else (
             "moderate" if ats_result.ats_score >= 35 else "weak"
         )

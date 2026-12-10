@@ -1,173 +1,98 @@
 import json
 import subprocess
-import time
-import sys
-import tempfile
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 
 DOCKER_IMAGE = "code-sandbox:latest"
-CONTAINER_NAME = "code-sandbox-runner"
 TIMEOUT_SECONDS = 5
 
 
-def run_local_python(code: str, test_cases: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Execute Python code locally (Fallback when Docker is missing)."""
-    # Create a temporary script that includes the user code and test runner
-    runner_template = """
-import json
-import sys
-import traceback
+def run_docker_container(
+    code: str,
+    language: str,
+    test_cases: List[Dict[str, Any]],
+    entry_function: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute code inside an isolated, network-disabled Docker container."""
+    lang_norm = language.lower()
+    if lang_norm in ("py", "python"):
+        lang_norm = "python"
+    elif lang_norm in ("c++", "cpp"):
+        lang_norm = "cpp"
+    else:
+        return {"success": False, "error": f"Unsupported language: {language}", "test_results": []}
 
-try:
-    exec_globals = {exec_globals}
-    exec({user_code_repr}, exec_globals)
-    
-    test_cases = {test_cases}
-    results = []
-    all_passed = True
-    
-    user_funcs = [v for k, v in exec_globals.items() if callable(v) and not k.startswith("__")]
-    
-    if not user_funcs:
-        print(json.dumps({"success": False, "error": "No function defined in code. Please define a function (e.g. def two_sum(...))."}))
-        sys.exit(0)
-        
-    target_func = user_funcs[0]
-    
-    for i, tc in enumerate(test_cases):
-        input_val = tc.get("input", "")
-        expected = tc.get("expected", "")
-        
-        args = []
-        if input_val != "":
-            try:
-                parsed = json.loads(input_val)
-                if isinstance(parsed, list):
-                    args = parsed
-                else:
-                    args = [parsed]
-            except:
-                if isinstance(input_val, str):
-                    args = [x.strip() for x in input_val.split(",")]
-                else:
-                    args = [input_val]
-                    
-        try:
-            output = target_func(*args)
-            actual = str(output)
-            passed = str(actual).strip().lower() == str(expected).strip().lower()
-            if not passed:
-                all_passed = False
-                
-            results.append({
-                "test": i + 1,
-                "input": input_val,
-                "expected": str(expected),
-                "actual": actual,
-                "passed": passed
-            })
-        except Exception as run_err:
-            all_passed = False
-            results.append({
-                "test": i + 1,
-                "input": input_val,
-                "expected": str(expected),
-                "actual": f"Runtime Error: {str(run_err)}",
-                "passed": False
-            })
-            
-    print(json.dumps({"success": True, "test_results": results, "all_passed": all_passed}))
-except Exception as e:
-    print(json.dumps({"success": False, "error": str(e), "trace": traceback.format_exc()}))
-"""
-    
-    full_code = runner_template.format(
-        exec_globals="{}",
-        user_code_repr=repr(code),
-        test_cases=json.dumps(test_cases)
-    )
-    
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as tmp:
-        tmp.write(full_code)
-        tmp_path = tmp.name
-        
+    payload = json.dumps({
+        "code": code,
+        "language": lang_norm,
+        "test_cases": test_cases,
+        "entry_function": entry_function,
+    })
+
     try:
         result = subprocess.run(
-            [sys.executable, tmp_path],
+            [
+                "docker", "run", "--rm", "-i",
+                "--network=none",
+                "--read-only",
+                "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--memory=256m",
+                "--cpus=1",
+                "--pids-limit=64",
+                DOCKER_IMAGE,
+            ],
+            input=payload,
             capture_output=True,
             text=True,
-            timeout=TIMEOUT_SECONDS
+            timeout=TIMEOUT_SECONDS + 5,
         )
-        
+
         if result.returncode == 0:
             try:
                 return json.loads(result.stdout.strip())
             except json.JSONDecodeError:
                 return {"success": True, "output": result.stdout, "test_results": []}
-        else:
-            return {"success": False, "error": result.stderr or "Local execution failed"}
-            
+
+        stderr = result.stderr or ""
+        if (
+            "docker: error during connect" in stderr
+            or "The system cannot find the file specified" in stderr
+            or "Cannot connect to the Docker daemon" in stderr
+            or "Unable to find image" in stderr
+        ):
+            return {
+                "success": False,
+                "error": "Isolated sandbox environment (Docker) is required and currently unavailable.",
+                "sandbox_unavailable": True,
+                "details": stderr.strip(),
+                "test_results": [],
+            }
+        return {"success": False, "error": stderr.strip() or "Execution failed", "test_results": []}
+
     except subprocess.TimeoutExpired:
-        return {"success": False, "error": "Execution timed out"}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-    finally:
-        if Path(tmp_path).exists():
-            Path(tmp_path).unlink()
-
-
-def run_docker_container(code: str, language: str, test_cases: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Execute code in a Docker container with timeout."""
-    
-    if language not in ["python", "cpp"]:
-        return {"success": False, "error": f"Unsupported language: {language}"}
-
-    try:
-        input_data = json.dumps({"code": code, "test_cases": test_cases})
-        
-        result = subprocess.run(
-            [
-                "docker", "run", "--rm",
-                "-e", f"CODE_INPUT={input_data}",
-                "-e", f"LANGUAGE={language}",
-                DOCKER_IMAGE,
-                language
-            ],
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT_SECONDS + 2
-        )
-        
-        if result.returncode == 0:
-            try:
-                output = json.loads(result.stdout)
-                return output
-            except json.JSONDecodeError:
-                return {"success": True, "output": result.stdout, "test_results": []}
-        else:
-            stderr = result.stderr or ""
-            if "docker: error during connect" in stderr or "The system cannot find the file specified" in stderr:
-                return {"success": False, "error": "DOCKER_NOT_RUNNING", "details": stderr}
-            return {"success": False, "error": stderr or "Execution failed"}
-            
-    except subprocess.TimeoutExpired:
-        return {"success": False, "error": f"Execution timed out after {TIMEOUT_SECONDS} seconds"}
+        return {"success": False, "error": f"Execution timed out after {TIMEOUT_SECONDS} seconds", "test_results": []}
     except FileNotFoundError:
-        return {"success": False, "error": "DOCKER_NOT_INSTALLED"}
+        return {
+            "success": False,
+            "error": "Isolated sandbox environment (Docker) is not installed on this host.",
+            "sandbox_unavailable": True,
+            "test_results": [],
+        }
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": str(e), "test_results": []}
 
 
 def build_sandbox_image():
     """Build the sandbox Docker image."""
     dockerfile_path = Path(__file__).parent / "Dockerfile.sandbox"
-    
+
     try:
         subprocess.run(
             ["docker", "build", "-t", DOCKER_IMAGE, "-f", str(dockerfile_path), str(Path(__file__).parent)],
             check=True,
-            capture_output=True
+            capture_output=True,
         )
         return True
     except subprocess.CalledProcessError as e:
@@ -175,74 +100,40 @@ def build_sandbox_image():
         return False
 
 
-def run_local_cpp(code: str, test_cases: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Execute C++ code locally using g++ (Fallback when Docker is missing)."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        src_path = Path(tmpdir) / "solution.cpp"
-        exe_path = Path(tmpdir) / "solution.exe" if sys.platform == "win32" else Path(tmpdir) / "solution"
-        
-        src_path.write_text(code)
-        
-        # Compile
-        compile_res = subprocess.run(
-            ["g++", str(src_path), "-o", str(exe_path)],
-            capture_output=True,
-            text=True
-        )
-        
-        if compile_res.returncode != 0:
-            return {"success": False, "error": f"Compilation Error: {compile_res.stderr}"}
-            
-        # Execute (Simple run for now, doesn't handle complex test cases as nicely as Python yet)
-        try:
-            run_res = subprocess.run(
-                [str(exe_path)],
-                capture_output=True,
-                text=True,
-                timeout=TIMEOUT_SECONDS
-            )
-            return {"success": True, "output": run_res.stdout, "test_results": []}
-        except subprocess.TimeoutExpired:
-            return {"success": False, "error": "Execution timed out"}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-
-
-def execute_python(code: str, test_cases: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Execute Python code with test cases, falling back to local if Docker fails."""
-    # Safety check: If the code looks like C++ but we're in Python mode, block it early
+def execute_python(
+    code: str,
+    test_cases: List[Dict[str, Any]],
+    entry_function: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute Python code strictly inside the isolated Docker sandbox."""
     if "using namespace std" in code or "#include <" in code:
-        return {"success": False, "error": "C++ code detected in Python runtime. Please switch to C++ mode."}
-
-    docker_res = run_docker_container(code, "python", test_cases)
-    
-    if not docker_res.get("success") and docker_res.get("error") in ["DOCKER_NOT_RUNNING", "DOCKER_NOT_INSTALLED"]:
-        print(f"[code_executor] Docker unavailable ({docker_res.get('error')}). Falling back to local execution...")
-        return run_local_python(code, test_cases)
-        
-    return docker_res
+        return {"success": False, "error": "C++ code detected in Python runtime. Please switch to C++ mode.", "test_results": []}
+    return run_docker_container(code, "python", test_cases, entry_function=entry_function)
 
 
-def execute_cpp(code: str, test_cases: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Execute C++ code with test cases."""
-    docker_res = run_docker_container(code, "cpp", test_cases)
-    
-    if not docker_res.get("success") and docker_res.get("error") in ["DOCKER_NOT_RUNNING", "DOCKER_NOT_INSTALLED"]:
-        print(f"[code_executor] Docker unavailable. Attempting local g++ execution...")
-        return run_local_cpp(code, test_cases)
-        
-    return docker_res
+def execute_cpp(
+    code: str,
+    test_cases: List[Dict[str, Any]],
+    entry_function: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute C++ code strictly inside the isolated Docker sandbox."""
+    return run_docker_container(code, "cpp", test_cases, entry_function=entry_function)
 
 
-def execute_code(code: str, language: str, test_cases: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Execute code in the specified language."""
+def execute_code(
+    code: str,
+    language: str,
+    test_cases: Optional[List[Dict[str, Any]]] = None,
+    entry_function: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute code in the specified language inside an isolated Docker sandbox."""
     if test_cases is None:
         test_cases = [{"input": "", "expected": ""}]
-    
+
     lang_lower = language.lower()
     if lang_lower in ["python", "py"]:
-        return execute_python(code, test_cases)
+        return execute_python(code, test_cases, entry_function=entry_function)
     elif lang_lower in ["cpp", "c++"]:
-        return execute_cpp(code, test_cases)
+        return execute_cpp(code, test_cases, entry_function=entry_function)
     else:
-        return {"success": False, "error": f"Unsupported language: {language}"}
+        return {"success": False, "error": f"Unsupported language: {language}", "test_results": []}

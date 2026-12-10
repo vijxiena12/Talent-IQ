@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Header, Query
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Header, Query, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 import tempfile, os
@@ -7,10 +7,10 @@ from pathlib import Path
 from database import SessionLocal, User, Assessment, JobDescription, get_assessments_by_user, create_assessment, create_resume
 from api_utils import get_session, update_session
 from code_executor import execute_code
-from dependencies import get_detectors
+from dependencies import get_session_behavior_engine
 import agent_5_interview_evaluator
 from logger import logger
-from routers.auth import resolve_user_id
+from routers.auth import get_current_user
 
 router = APIRouter(prefix="/api", tags=["candidate"])
 
@@ -86,12 +86,8 @@ def clean_skills_list(skills_list):
     return cleaned
 
 @router.get("/individual/profile")
-def get_profile(user_id: Optional[int] = Query(None), authorization: Optional[str] = Header(None)):
-    try:
-        resolved_id = resolve_user_id(user_id, authorization)
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=str(e))
-        
+def get_profile(current_user: User = Depends(get_current_user)):
+    resolved_id = current_user.id
     logger.info(f"Fetching profile for user: {resolved_id}")
     db = SessionLocal()
     try:
@@ -140,12 +136,8 @@ def get_profile(user_id: Optional[int] = Query(None), authorization: Optional[st
         db.close()
 
 @router.get("/individual/history")
-def get_history(user_id: Optional[int] = Query(None), authorization: Optional[str] = Header(None)):
-    try:
-        resolved_id = resolve_user_id(user_id, authorization)
-    except Exception as e:
-        raise HTTPException(status_code=401, detail=str(e))
-        
+def get_history(current_user: User = Depends(get_current_user)):
+    resolved_id = current_user.id
     logger.info(f"Fetching history for user: {resolved_id}")
     assessments = get_assessments_by_user(resolved_id)
     return [
@@ -162,12 +154,8 @@ def get_history(user_id: Optional[int] = Query(None), authorization: Optional[st
     ]
 
 @router.get("/individual/resume-suggestions")
-def get_resume_suggestions(user_id: Optional[int] = Query(None), authorization: Optional[str] = Header(None)):
-    try:
-        resolved_id = resolve_user_id(user_id, authorization)
-    except Exception as e:
-        raise HTTPException(status_code=401, detail=str(e))
-        
+def get_resume_suggestions(current_user: User = Depends(get_current_user)):
+    resolved_id = current_user.id
     logger.info(f"Fetching resume suggestions for user: {resolved_id}")
     # Fetch the last resume uploaded by this user
     db_session = SessionLocal()
@@ -189,10 +177,11 @@ def get_resume_suggestions(user_id: Optional[int] = Query(None), authorization: 
 @router.post("/individual/apply")
 async def apply_to_job(
     job_id: int = Form(...),
-    user_id: int = Form(...),
     file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
 ):
     """Candidate uploads their resume to apply for a specific job."""
+    user_id = current_user.id
     logger.info(f"User {user_id} applying to job {job_id} with file: {file.filename}")
 
     db_session = SessionLocal()
@@ -222,27 +211,29 @@ async def apply_to_job(
         tmp_path = tmp.name
 
     try:
+        import uuid
         from extractor import extract_resume, extract_skills
-        from vector_store import store_resume_chunks, store_jd_requirements_tagged, clear_collections, store_skills
+        from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
         from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
         import agent_3_validator
 
-        clear_collections()
-        chunks = extract_resume(tmp_path)
-        store_resume_chunks(chunks)
-        jd_items = _extract_jd_requirements(job.raw_text)
-        resume_items = _extract_resume_skill_items(chunks)
+        apply_scope = f"apply-{uuid.uuid4()}"
+        with vector_scope(scope_id=apply_scope, jd_id=job_id):
+            chunks = extract_resume(tmp_path)
+            store_resume_chunks(chunks)
+            jd_items = _extract_jd_requirements(job.raw_text)
+            resume_items = _extract_resume_skill_items(chunks)
 
-        # Extract structured skills from resume and JD
-        resume_skills = extract_skills(" ".join([c.content for c in chunks]))
-        jd_skills = jd_items
-        
-        # Store skills in ChromaDB
-        store_skills(resume_skills, "resume")
-        store_skills(jd_skills, "jd")
+            # Extract structured skills from resume and JD
+            resume_skills = extract_skills(" ".join([c.content for c in chunks]))
+            jd_skills = jd_items
+            
+            # Store skills in ChromaDB
+            store_skills(resume_skills, "resume")
+            store_skills(jd_skills, "jd")
 
-        store_jd_requirements_tagged(jd_items, resume_items, job.title)
-        ats = agent_3_validator.run(job.raw_text)
+            store_jd_requirements_tagged(jd_items, resume_items, job.title)
+            ats = agent_3_validator.run(job.raw_text)
 
         result_data = {
             "ats_score": ats.ats_score,
@@ -257,6 +248,7 @@ async def apply_to_job(
             jd_id=job_id,
             analysis_data=result_data,
         )
+        tag_scope_metadata(apply_scope, resume_id=resume.id, jd_id=job_id)
 
         return {
             "status": "success",
@@ -277,26 +269,27 @@ class CodeExecuteRequest(BaseModel):
     code: str
     language: str
     test_cases: List[dict]
+    entry_function: Optional[str] = None
 
 @router.post("/code/execute")
-def execute_code_endpoint(req: CodeExecuteRequest):
+def execute_code_endpoint(req: CodeExecuteRequest, current_user: User = Depends(get_current_user)):
     logger.info(f"Executing code for language: {req.language}")
-    result = execute_code(req.code, req.language, req.test_cases)
+    result = execute_code(req.code, req.language, req.test_cases, entry_function=req.entry_function)
     return result
 
 class AssessmentSubmitRequest(BaseModel):
     session_id: str
     interview_answers: List[dict] = []
     resume_id: Optional[int] = 1
-    user_id: Optional[int] = 2
+    user_id: Optional[int] = None
     mcq_score: float
     dsa_code: str
     dsa_feedback: dict
-    integrity_score: float
+    integrity_score: Optional[float] = None
 
 @router.post("/individual/submit-assessment")
-def submit_assessment(req: AssessmentSubmitRequest):
-    logger.info(f"Submitting assessment for session: {req.session_id}")
+def submit_assessment(req: AssessmentSubmitRequest, current_user: User = Depends(get_current_user)):
+    logger.info(f"Submitting assessment for session: {req.session_id} by user {current_user.id}")
     # Evaluate interview answers using agent_5
     mock_interview_feedback = {}
     if req.interview_answers:
@@ -305,34 +298,55 @@ def submit_assessment(req: AssessmentSubmitRequest):
         except Exception as e:
             logger.error(f"[submit-assessment] Interview evaluation failed: {e}")
             mock_interview_feedback = {
+                "interview_score": 0.0,
                 "overall_impression": "Evaluation unavailable.",
                 "strengths": [],
                 "areas_for_improvement": ["Unable to evaluate interview answers."],
                 "technical_accuracy": "N/A"
             }
 
-    # Save feedback to session
+    # Authoritative integrity score from persisted session proctoring logs
     session = get_session(req.session_id)
-    if session:
-        update_session(req.session_id, "mock_interview_feedback", mock_interview_feedback)
-        update_session(req.session_id, "dsa_feedback", req.dsa_feedback)
+    if session is not None:
+        suspicion = float(session.get("suspicion_score") or 0.0)
+        authoritative_integrity = round(max(0.0, min(100.0, 100.0 - suspicion)), 1)
+    elif req.integrity_score is not None:
+        authoritative_integrity = round(max(0.0, min(100.0, float(req.integrity_score))), 1)
+    else:
+        authoritative_integrity = 100.0
 
-    # Get behavior summary from rules engine (active session)
-    _, _, _, rules_obj = get_detectors()
-    behavior_summary = rules_obj.get_behavior_summary()
+    # Get behavior summary from session-isolated rules engine (active session)
+    rules_obj = get_session_behavior_engine(req.session_id)
+    behavior_summary = (session.get("behavior_summary") if session else None) or rules_obj.get_behavior_summary()
 
     assessment = create_assessment(
         resume_id=req.resume_id or 1,
-        individual_id=req.user_id or 2,
+        individual_id=current_user.id,
         mcq_score=req.mcq_score,
         dsa_code=req.dsa_code,
         dsa_feedback=req.dsa_feedback,
-        integrity_score=req.integrity_score,
+        integrity_score=authoritative_integrity,
         behavior_summary=behavior_summary,
         interview_feedback=mock_interview_feedback
     )
 
-    return {"status": "success", "assessment_id": assessment.id}
+    dsa_score = (assessment.dsa_feedback or {}).get("score", 0.0)
+    interview_score = (assessment.interview_feedback or {}).get("interview_score", 0.0)
+    scores_payload = {
+        "mcq_score": assessment.mcq_score,
+        "dsa_score": dsa_score,
+        "interview_score": interview_score,
+        "technical_score": assessment.overall_score,
+        "overall_score": assessment.overall_score,
+        "integrity_score": assessment.integrity_score,
+    }
+
+    if session:
+        update_session(req.session_id, "mock_interview_feedback", mock_interview_feedback)
+        update_session(req.session_id, "dsa_feedback", assessment.dsa_feedback)
+        update_session(req.session_id, "scores", scores_payload)
+
+    return {"status": "success", "assessment_id": assessment.id, "scores": scores_payload}
 
 def generate_llm_suggestions(resume_text: str, jd_text: str, matching_skills: list, missing_skills: list) -> list:
     import requests
@@ -487,35 +501,15 @@ async def analyze_resume_endpoint(
     jd: Optional[str] = Form(None),
     jd_text: Optional[str] = Form(None),
     job_title: str = Form("Target Role"),
-    authorization: Optional[str] = Header(None)
+    current_user: User = Depends(get_current_user),
 ):
     import re
     logger.info(f"Analyzing resume for job title '{job_title}'")
-    
-    # 1. Resolve user from token
-    user_id = None
-    if authorization:
-        try:
-            parts = authorization.split(" ")
-            if len(parts) == 2 and parts[0].lower() == "bearer":
-                token = parts[1]
-                from routers.auth import decode_jwt_token
-                payload = decode_jwt_token(token)
-                if payload and "user_id" in payload:
-                    user_id = int(payload["user_id"])
-                elif token.startswith("demo-token-"):
-                    user_id = int(token.replace("demo-token-", ""))
-                elif token.startswith("google-token-"):
-                    user_id = int(token.replace("google-token-", ""))
-        except Exception:
-            pass
 
+    user_id = current_user.id
     db = SessionLocal()
-    user = None
-    if user_id:
-        user = db.query(User).filter(User.id == user_id).first()
-    
-    email = user.email if user else "candidate@demo.ai"
+    user = db.query(User).filter(User.id == user_id).first()
+    email = user.email if user else current_user.email
     
     # 2. Save file persistently
     import time
@@ -532,32 +526,34 @@ async def analyze_resume_endpoint(
     success = False
         
     try:
-        from vector_store import store_resume_chunks, store_jd_requirements_tagged, clear_collections, store_skills
+        import uuid
+        from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
         from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
         from extractor import extract_resume, extract_text_from_pdf, extract_skills
         import agent_3_validator
         
-        clear_collections()
-        chunks = extract_resume(tmp_path)
-        store_resume_chunks(chunks)
-        
-        raw_text = extract_text_from_pdf(tmp_path)
-        
-        actual_jd = jd or jd_text or "General Skill Assessment"
-        jd_items = _extract_jd_requirements(actual_jd)
-        resume_items = _extract_resume_skill_items(chunks)
+        analyze_scope = f"analyze-{uuid.uuid4()}"
+        with vector_scope(scope_id=analyze_scope):
+            chunks = extract_resume(tmp_path)
+            store_resume_chunks(chunks)
+            
+            raw_text = extract_text_from_pdf(tmp_path)
+            
+            actual_jd = jd or jd_text or "General Skill Assessment"
+            jd_items = _extract_jd_requirements(actual_jd)
+            resume_items = _extract_resume_skill_items(chunks)
 
-        # Extract structured skills from resume and JD
-        resume_skills = extract_skills(" ".join([c.content for c in chunks]))
-        jd_skills = jd_items
-        
-        # Store skills in ChromaDB
-        store_skills(resume_skills, "resume")
-        store_skills(jd_skills, "jd")
-        
-        store_jd_requirements_tagged(jd_items, resume_items, job_title)
-        
-        ats = agent_3_validator.run(actual_jd)
+            # Extract structured skills from resume and JD
+            resume_skills = extract_skills(" ".join([c.content for c in chunks]))
+            jd_skills = jd_items
+            
+            # Store skills in ChromaDB
+            store_skills(resume_skills, "resume")
+            store_skills(jd_skills, "jd")
+            
+            store_jd_requirements_tagged(jd_items, resume_items, job_title)
+            
+            ats = agent_3_validator.run(actual_jd)
         
         # Calculate dynamic breakdown and suggestions
         scores = calculate_dynamic_scores(raw_text, ats, actual_jd, job_title)
@@ -667,6 +663,7 @@ async def analyze_resume_endpoint(
             jd_id=None,
             analysis_data=result_data
         )
+        tag_scope_metadata(analyze_scope, resume_id=resume_obj.id)
         
         # 4. If user is logged in, also update their skills, location, and full_name in user table if empty
         if user:
