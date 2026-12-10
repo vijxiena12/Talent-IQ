@@ -1,0 +1,14 @@
+version: '3.8'
+
+services:
+  sandbox:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.sandbox
+    image: code-sandbox:latest
+    profiles:
+      - buildonly
+
+networks:
+  default:
+    name: smart hire-network
