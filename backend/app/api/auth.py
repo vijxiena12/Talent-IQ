@@ -102,10 +102,6 @@ def require_recruiter(current_user: User = Depends(get_current_user)) -> User:
     return current_user
 
 
-def resolve_user_id(authorization: Optional[str] = Header(None)) -> int:
-    user = get_current_user(authorization)
-    return user.id
-
 class RegisterRequest(BaseModel):
     email: str
     password: str

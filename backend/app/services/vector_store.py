@@ -1277,23 +1277,6 @@ def search_historical_resumes(
     )
 
 
-# CLEAR DB (legacy helper for standalone CLI/Streamlit scripts; never called in API routes)
-def clear_collections():
-    global collection, jd_collection
-
-    try:
-        client.delete_collection("resume")
-    except:
-        pass
-    try:
-        client.delete_collection("jd_requirements")
-    except:
-        pass
-
-    collection = client.get_or_create_collection("resume")
-    jd_collection = client.get_or_create_collection("jd_requirements")
-
-
 # ── Unified query_resume wrapper ──────────────────────────────────────────────
 def query_resume(
     query=None,

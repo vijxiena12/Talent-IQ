@@ -129,30 +129,6 @@ class IntegrityLog(Base):
     assessment = relationship("Assessment", back_populates="integrity_logs")
 
 
-class UserCreate(BaseModel):
-    email: str
-    password: str
-    role: str  # RECRUITER or INDIVIDUAL
-
-
-class UserResponse(BaseModel):
-    id: int
-    email: str
-    role: str
-    created_at: datetime
-
-    class Config:
-        from_attributes = True
-
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
 def create_user(email: str, password: str, role: str, full_name: Optional[str] = None) -> User:
     password_hash = pwd_context.hash(password)
     user = User(email=email, password_hash=password_hash, role=role, full_name=full_name)
@@ -164,23 +140,6 @@ def create_user(email: str, password: str, role: str, full_name: Optional[str] =
         return user
     finally:
         db.close()
-
-
-def get_or_create_google_user(email: str) -> User:
-    db = SessionLocal()
-    try:
-        user = db.query(User).filter(User.email == email).first()
-        if not user:
-            role = "INDIVIDUAL"
-            # For Google users, we don't need a real password hash
-            user = User(email=email, password_hash="GOOGLE_OAUTH_ACCOUNT", role=role)
-            db.add(user)
-            db.commit()
-            db.refresh(user)
-        return user
-    finally:
-        db.close()
-
 
 
 def authenticate_user(email: str, password: str) -> Optional[User]:
@@ -428,18 +387,6 @@ def get_resume_by_id(resume_id: int) -> Optional[Resume]:
         db.close()
 
 
-def update_resume_analysis(resume_id: int, ats_score: float, matching_skills: list, missing_skills: list, analysis_data: dict):
-    db = SessionLocal()
-    try:
-        resume = db.query(Resume).filter(Resume.id == resume_id).first()
-        if resume:
-            resume.ats_score = ats_score
-            resume.matching_skills = matching_skills
-            resume.missing_skills = missing_skills
-            resume.analysis_data = analysis_data
-            db.commit()
-    finally:
-        db.close()
 def update_user_profile(user_id, data):
     db_session = SessionLocal()
     try:

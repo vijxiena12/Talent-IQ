@@ -65,9 +65,3 @@ class AssessmentData(BaseModel):
     dsa: DSAQuestion
     is_fallback: bool = False
     fallback_reason: Optional[str] = None
-
-class ScreenerOutput(BaseModel):
-    ats_result: ATSResult
-    evaluation: EvaluationResult
-    interview_questions: InterviewQuestions
-    assessment: Optional[AssessmentData] = None
