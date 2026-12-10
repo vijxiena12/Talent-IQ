@@ -1,5 +1,5 @@
 import { Navigate } from "react-router-dom"
-import IndividualDashboard from "@/pages/Individual/IndividualDashboard"
+import IndividualDashboard from "@/pages/candidate/IndividualDashboard"
 
 export default function Dashboard() {
   const userStr = localStorage.getItem("user")

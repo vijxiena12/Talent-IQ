@@ -2,8 +2,8 @@ import { ChangeEvent, useState, useEffect } from "react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { api } from "@/lib/api"
-import { SketchyDashboardLayout } from "@/components/SketchyDashboardLayout"
-import { SketchyCard } from "@/components/SketchyCard"
+import { SketchyDashboardLayout } from "@/components/layout/SketchyDashboardLayout"
+import { SketchyCard } from "@/components/layout/SketchyCard"
 import { RefreshCw, FileText } from "lucide-react"
 
 interface AssessmentHistory {

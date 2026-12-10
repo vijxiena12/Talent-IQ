@@ -10,8 +10,8 @@ import {
   CheckCircle2,
   AlertCircle
 } from "lucide-react"
-import { SketchyDashboardLayout } from "@/components/SketchyDashboardLayout"
-import { SketchyCard } from "@/components/SketchyCard"
+import { SketchyDashboardLayout } from "@/components/layout/SketchyDashboardLayout"
+import { SketchyCard } from "@/components/layout/SketchyCard"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"

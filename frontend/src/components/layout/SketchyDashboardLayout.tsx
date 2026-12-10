@@ -1,6 +1,6 @@
 import React from "react"
-import { SidebarProvider, SidebarInset, SidebarTrigger } from "@/components/sidebar"
-import { AppSidebar } from "@/components/app-sidebar"
+import { SidebarProvider, SidebarInset, SidebarTrigger } from "@/components/layout/sidebar"
+import { AppSidebar } from "@/components/layout/app-sidebar"
 import { Separator } from "@/components/ui/separator"
 import { SquiggleFilter, GraphPaper } from "@/components/ui/Sketchy"
 

@@ -13,8 +13,8 @@ import { motion } from "framer-motion"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import { Badge } from "@/components/ui/badge"
-import { SketchyDashboardLayout } from "@/components/SketchyDashboardLayout"
-import { SketchyCard } from "@/components/SketchyCard"
+import { SketchyDashboardLayout } from "@/components/layout/SketchyDashboardLayout"
+import { SketchyCard } from "@/components/layout/SketchyCard"
 
 const metrics = [
   { label: "Hire Rate", val: "14.2%", change: "+2.4%", icon: Target, color: "text-amber-800", bg: "bg-amber-100" },

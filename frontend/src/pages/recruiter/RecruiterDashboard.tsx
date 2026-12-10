@@ -20,8 +20,8 @@ import {
   ArrowUpRight,
   Zap
 } from "lucide-react"
-import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/sidebar"
-import { AppSidebar } from "@/components/app-sidebar"
+import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/layout/sidebar"
+import { AppSidebar } from "@/components/layout/app-sidebar"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -29,7 +29,7 @@ import { Badge } from "@/components/ui/badge"
 import { Separator } from "@/components/ui/separator"
 import { Progress } from "@/components/ui/progress"
 import { api } from "@/lib/api"
-import { SketchyDashboardLayout } from "@/components/SketchyDashboardLayout"
+import { SketchyDashboardLayout } from "@/components/layout/SketchyDashboardLayout"
 
 interface Job {
   id: number

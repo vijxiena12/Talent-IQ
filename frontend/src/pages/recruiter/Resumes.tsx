@@ -16,8 +16,8 @@ import { Input } from "@/components/ui/input"
 import { Separator } from "@/components/ui/separator"
 import { Badge } from "@/components/ui/badge"
 import { api } from "@/lib/api"
-import { SketchyDashboardLayout } from "@/components/SketchyDashboardLayout"
-import { SketchyCard } from "@/components/SketchyCard"
+import { SketchyDashboardLayout } from "@/components/layout/SketchyDashboardLayout"
+import { SketchyCard } from "@/components/layout/SketchyCard"
 
 const resumes = [
   { 

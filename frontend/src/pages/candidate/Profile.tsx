@@ -2,8 +2,8 @@ import { ChangeEvent, useEffect, useState } from "react"
 import { Mail, Phone, MapPin, ExternalLink, ShieldCheck, FileText } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { SketchyDashboardLayout } from "@/components/SketchyDashboardLayout"
-import { SketchyCard } from "@/components/SketchyCard"
+import { SketchyDashboardLayout } from "@/components/layout/SketchyDashboardLayout"
+import { SketchyCard } from "@/components/layout/SketchyCard"
 import { api, API_BASE } from "@/lib/api"
 
 interface ExperienceItem {

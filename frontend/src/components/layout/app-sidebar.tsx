@@ -27,7 +27,7 @@ import {
   SidebarMenuItem,
   SidebarRail,
   useSidebar,
-} from "@/components/sidebar"
+} from "@/components/layout/sidebar"
 import { cn } from "@/lib/utils"
 
 const recruiterNavItems = [
