@@ -60,6 +60,11 @@ const individualNavItems = [
     icon: User,
   },
   {
+    title: "Browse Jobs",
+    url: "/individual/jobs",
+    icon: Briefcase,
+  },
+  {
     title: "Take Assessment",
     url: "/individual/assessment",
     icon: Target,

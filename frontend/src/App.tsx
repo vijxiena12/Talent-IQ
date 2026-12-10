@@ -11,6 +11,7 @@ import AssessmentSuite from "@/pages/candidate/AssessmentSuite"
 import Screening from "@/pages/recruiter/Screening"
 import PreviewPage from "@/pages/common/Preview"
 import Profile from "@/pages/candidate/Profile"
+import BrowseJobs from "@/pages/candidate/BrowseJobs"
 import { SketchyLanding } from "@/components/ui/Sketchy"
 import ProtectedRoute from "@/components/layout/ProtectedRoute"
 
@@ -28,7 +29,7 @@ function App() {
       <Route path="/analytics" element={<ProtectedRoute><Analytics /></ProtectedRoute>} />
       <Route path="/settings" element={<ProtectedRoute><SettingsPage /></ProtectedRoute>} />
       <Route path="/individual/assessment" element={<ProtectedRoute><AssessmentSuite /></ProtectedRoute>} />
-
+      <Route path="/individual/jobs" element={<ProtectedRoute><BrowseJobs /></ProtectedRoute>} />
       <Route path="/individual/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
       <Route path="/preview" element={<ProtectedRoute><PreviewPage /></ProtectedRoute>} />
     </Routes>
