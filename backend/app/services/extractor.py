@@ -1,4 +1,6 @@
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import List
 
@@ -173,8 +175,55 @@ def chunk_resume(raw_text: str) -> List[ResumeChunk]:
     return chunks
 
 
+def extract_text_from_docx(docx_path: str) -> str:
+    """Extract text from a .docx file using stdlib zipfile + XML parsing."""
+    path = Path(docx_path)
+    if not path.exists():
+        raise FileNotFoundError(f"DOCX not found: {docx_path}")
+    paragraphs: List[str] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise ValueError("Invalid DOCX file: word/document.xml not found")
+        xml_bytes = zf.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    for para in root.iter(f"{ns}p"):
+        texts = [node.text for node in para.iter(f"{ns}t") if node.text]
+        line = "".join(texts).strip()
+        if line:
+            paragraphs.append(line)
+    return "\n".join(paragraphs)
+
+
+def extract_text_from_txt(txt_path: str) -> str:
+    """Extract text from a plain text resume (.txt / .md)."""
+    path = Path(txt_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Text resume not found: {txt_path}")
+    for enc in ("utf-8", "utf-8-sig", "latin-1"):
+        try:
+            return path.read_text(encoding=enc)
+        except UnicodeDecodeError:
+            continue
+    return path.read_text(encoding="utf-8", errors="ignore")
+
+
+def extract_resume_text(file_path: str) -> str:
+    """Extract plain text from .pdf, .docx, or .txt resumes."""
+    suffix = Path(file_path).suffix.lower()
+    if suffix == ".pdf":
+        return extract_text_from_pdf(file_path)
+    if suffix == ".docx":
+        return extract_text_from_docx(file_path)
+    if suffix in (".txt", ".md", ".rtf"):
+        return extract_text_from_txt(file_path)
+    if suffix == ".doc":
+        raise ValueError("Legacy binary .doc format is not supported. Please upload .pdf, .docx, or .txt.")
+    return extract_text_from_txt(file_path)
+
+
 def extract_resume(pdf_path: str) -> List[ResumeChunk]:
-    raw_text = extract_text_from_pdf(pdf_path)
+    raw_text = extract_resume_text(pdf_path)
     return chunk_resume(raw_text)
 
 

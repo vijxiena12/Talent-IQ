@@ -12,7 +12,8 @@ from app.api.auth import get_current_user
 from app.services.api_utils import create_session, get_session, update_session, decode_base64_frame, log_integrity_event
 from app.core.dependencies import get_detectors, get_session_proctor_lock, get_session_behavior_engine
 from app.services.vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
-from app.services.extractor import extract_resume, extract_skills
+from app.services.extractor import extract_resume, extract_resume_text, extract_skills
+from app.services.profile_parser import build_genuine_profile_data
 from app.services.jd_extractor import _extract_jd_requirements, _extract_resume_skill_items
 from app.agents import agent_3_validator, agent_2_evaluator, agent_1_interviewer, agent_4_assessor
 from app.core.logger import logger
@@ -90,93 +91,26 @@ async def screen(
         db_session = SessionLocal()
         user = db_session.query(User).filter(User.id == current_user.id).first()
         
-        # Generate profile_data to keep Candidate Profile updated
-        import re
-        raw_text = " ".join([c.content for c in chunks])
-        summary_text = ats.summary
-        experience_items = []
-        project_items = []
-        location = user.location if (user and user.location) else "San Francisco, CA"
-        phone = "+1 (555) 000-0000"
-        
-        for c in chunks:
-            if c.section == "summary":
-                summary_text = c.content
-            elif c.section == "experience":
-                blocks = c.content.split("\n\n")
-                for b in blocks:
-                    b_lines = [line.strip() for line in b.split("\n") if line.strip()]
-                    if b_lines:
-                        experience_items.append({
-                            "role": b_lines[0][:60],
-                            "company": b_lines[1][:60] if len(b_lines) > 1 else "Tech Company",
-                            "period": "2021 - Present",
-                            "description": "\n".join(b_lines[2:]) if len(b_lines) > 2 else b
-                        })
-            elif c.section == "projects":
-                blocks = c.content.split("\n\n")
-                for b in blocks:
-                    b_lines = [line.strip() for line in b.split("\n") if line.strip()]
-                    if b_lines:
-                        project_items.append({
-                            "title": b_lines[0][:60],
-                            "description": "\n".join(b_lines[1:]) if len(b_lines) > 1 else b
-                        })
-                        
-        if not experience_items:
-            experience_items = [
-                {
-                    "role": "Software Developer",
-                    "company": "Enterprise Tech",
-                    "period": "2022 - Present",
-                    "description": "Developed features, maintained cloud pipelines, and optimized databases."
-                }
-            ]
-        if not project_items:
-            project_items = [
-                {
-                    "title": "TalentIQ AI Platform Integration",
-                    "description": "Implemented full resume parser, proctored testing suite, and ATS analysis."
-                }
-            ]
-            
-        phone_match = re.search(r"[\+\(]?\d[\d\s\-\(\)]{6,}\d", raw_text)
-        if phone_match:
-            phone = phone_match.group(0)
-            
-        location_matches = re.finditer(r"\b([A-Z][a-zA-Z \t]{1,19},\s*[A-Z][a-zA-Z \t]{1,19}(?:,\s*[A-Z][a-zA-Z \t]{1,19})?)\b", raw_text)
-        for m in location_matches:
-            loc_candidate = m.group(0).strip()
-            loc_lower = loc_candidate.lower()
-            if not any(term in loc_lower for term in [
-                "github", "linkedin", "vscode", "vs code", "visual studio", "api", "framework", "library", 
-                "python", "numpy", "pandas", "react", "node", "skills", "tools", "languages",
-                "sql", "typescript", "javascript", "c++", "c#", "java", "html", "css", "git", "docker", 
-                "kubernetes", "aws", "gcp", "azure", "database", "mongodb", "postgresql", "mysql"
-            ]):
-                location = " ".join([line.strip() for line in loc_candidate.split("\n") if line.strip()])
-                break
+        # Generate genuine profile_data without fabricated defaults
+        raw_text = extract_resume_text(tmp_path) or " ".join([c.content for c in chunks])
+        profile_data = build_genuine_profile_data(
+            user=user,
+            email=effective_email,
+            chunks=chunks,
+            raw_text=raw_text,
+            resume_skills=resume_skills,
+            ats_score=ats.ats_score,
+            fallback_summary=ats.summary,
+            job_title=job_title,
+        )
 
-        profile_data = {
-            "name": user.full_name if (user and user.full_name) else effective_email.split("@")[0].title(),
-            "title": job_title,
-            "location": location,
-            "email": effective_email,
-            "phone": phone,
-            "summary": summary_text,
-            "skills": resume_skills,
-            "experience": experience_items,
-            "projects": project_items,
-            "ats_score": ats.ats_score
-        }
-
-        # Save all resume skills, location, and name to user table in db if user exists
+        # Save all extracted resume skills and genuine contact details if currently unset
         if user:
             user.skills = list(sorted(set(resume_skills)))
-            if not user.full_name:
-                user.full_name = effective_email.split("@")[0].title()
-            if location and not user.location:
-                user.location = location
+            if profile_data.get("location") and not user.location:
+                user.location = profile_data["location"]
+            if profile_data.get("phone") and not user.phone:
+                user.phone = profile_data["phone"]
             db_session.commit()
             db_session.refresh(user)
 
@@ -267,6 +201,38 @@ def proctor(req: ProctorRequest, current_user: User = Depends(get_current_user))
         "suspicion_score": session["suspicion_score"],
         "alerts": stats["alerts"],
         "behavior": stats["behavior"],
+    }
+
+
+class BrowserIntegrityEventRequest(BaseModel):
+    session_id: str
+    event_type: str
+    message: str
+    score_increment: int = 5
+
+
+@router.post("/proctor/event")
+def log_browser_proctor_event(req: BrowserIntegrityEventRequest, current_user: User = Depends(get_current_user)):
+    session = get_session(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if session.get("user_id") is not None and session.get("user_id") != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to access this session")
+
+    increment = max(0, min(25, int(req.score_increment)))
+    log_integrity_event(
+        req.session_id,
+        req.event_type,
+        req.message,
+        score_increment=increment,
+    )
+    updated = get_session(req.session_id)
+    suspicion = float(updated.get("suspicion_score") or 0.0) if updated else 0.0
+    return {
+        "status": "logged",
+        "event_type": req.event_type,
+        "suspicion_score": suspicion,
+        "integrity_score": round(max(0.0, min(100.0, 100.0 - suspicion)), 1),
     }
 
 @router.get("/results/{session_id}")

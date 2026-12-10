@@ -121,6 +121,8 @@ class UserUpdate(BaseModel):
     email: Optional[str] = None
     bio: Optional[str] = None
     location: Optional[str] = None
+    phone: Optional[str] = None
+    headline: Optional[str] = None
     avatar_url: Optional[str] = None
     skills: Optional[List[str]] = None
     experience_years: Optional[int] = None
@@ -193,6 +195,8 @@ def update_profile_endpoint(req: UserUpdate, current_user: User = Depends(get_cu
             "email": user.email,
             "bio": user.bio,
             "location": user.location,
+            "phone": user.phone,
+            "headline": user.headline,
             "avatar_url": user.avatar_url,
             "skills": user.skills,
             "experience_years": user.experience_years
@@ -237,40 +241,89 @@ def get_user_dashboard(current_user: User = Depends(get_current_user)):
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
             
-        from app.db.database import get_assessments_by_user
+        from app.db.database import get_assessments_by_user, JobDescription
+        from sqlalchemy.orm import joinedload
+
         assessments = get_assessments_by_user(resolved_id)
-        history_data = [
+        assessments_data = [
             {
                 "id": a.id,
+                "resume_id": a.resume_id,
                 "mcq_score": a.mcq_score,
+                "dsa_score": (a.dsa_feedback or {}).get("score", 0.0),
+                "interview_score": (a.interview_feedback or {}).get("interview_score", 0.0),
                 "integrity_score": a.integrity_score,
                 "overall_score": a.overall_score,
-                "interview_feedback": a.interview_feedback,
-                "behavior_summary": a.behavior_summary,
-                "completed_at": a.completed_at.isoformat() if a.completed_at else None
+                "interview_feedback": a.interview_feedback or {},
+                "behavior_summary": a.behavior_summary or {},
+                "dsa_feedback": a.dsa_feedback or {},
+                "completed_at": a.completed_at.isoformat() if a.completed_at else None,
             }
             for a in assessments
         ]
 
-        # Fetch resumes associated with the user
-        user_resumes = db.query(Resume).filter(
-            (Resume.candidate_id == resolved_id) | (Resume.candidate_email == user.email)
-        ).all()
+        def get_skill_names(skills_list):
+            out = []
+            for s in (skills_list or []):
+                if isinstance(s, dict):
+                    req = s.get("requirement") or s.get("skill") or ""
+                else:
+                    req = str(s)
+                if req:
+                    out.append(req)
+            return out
 
+        # Fetch all candidate resumes separated cleanly into standalone scans vs job applications
+        user_resumes = (
+            db.query(Resume)
+            .options(joinedload(Resume.job))
+            .filter((Resume.candidate_id == resolved_id) | (Resume.candidate_email == user.email))
+            .order_by(Resume.uploaded_at.desc(), Resume.id.desc())
+            .all()
+        )
+
+        resume_scans = []
+        applications = []
         for r in user_resumes:
-            history_data.append({
-                "id": 1000 + r.id,
-                "mcq_score": r.ats_score,
-                "integrity_score": 100.0,
-                "overall_score": r.ats_score,
-                "interview_feedback": {},
-                "behavior_summary": {},
-                "completed_at": r.uploaded_at.isoformat() if r.uploaded_at else None
-            })
+            analysis_data = r.analysis_data or {}
+            ats_result = analysis_data.get("ats_result", analysis_data)
+            matched_names = get_skill_names(r.matching_skills or ats_result.get("matching_skills"))
+            missing_names = get_skill_names(r.missing_skills or ats_result.get("missing_skills"))
+            partial_names = get_skill_names(ats_result.get("partial_matches"))
+            suggestions_list = ats_result.get("suggestions") or []
+            if not suggestions_list and r.missing_skills:
+                suggestions_list = [
+                    s.get("reason", s.get("requirement", "")) if isinstance(s, dict) else str(s)
+                    for s in r.missing_skills
+                ]
 
-        # Sort combined history by completed_at descending
-        history_data.sort(key=lambda x: x["completed_at"] or "", reverse=True)
-        
+            scan_entry = {
+                "id": r.id,
+                "file_name": r.file_name,
+                "job_title": ats_result.get("job_title") or (r.job.title if r.job else "Resume ATS Scan"),
+                "ats_score": r.ats_score or 0.0,
+                "matching_skills": matched_names,
+                "missing_skills": missing_names,
+                "partial_matches": partial_names,
+                "breakdown": ats_result.get("breakdown") or {},
+                "suggestions": suggestions_list,
+                "summary": ats_result.get("summary") or "",
+                "uploaded_at": r.uploaded_at.isoformat() if r.uploaded_at else None,
+                "resume_url": f"/api/recruiter/resume/{r.id}/download",
+            }
+            if r.jd_id is None:
+                resume_scans.append(scan_entry)
+            else:
+                applications.append({
+                    **scan_entry,
+                    "job_id": r.jd_id,
+                    "job_title": r.job.title if r.job else scan_entry["job_title"],
+                    "department": r.job.department if r.job else None,
+                    "location": r.job.location if r.job else None,
+                    "status": analysis_data.get("application_status") or "Screened",
+                    "applied_at": r.uploaded_at.isoformat() if r.uploaded_at else None,
+                })
+
         profile_data = {
             "user_id": user.id,
             "email": user.email,
@@ -278,93 +331,98 @@ def get_user_dashboard(current_user: User = Depends(get_current_user)):
             "full_name": user.full_name or user.email.split("@")[0].title(),
             "bio": user.bio,
             "location": user.location,
+            "phone": user.phone,
+            "headline": user.headline,
             "avatar_url": user.avatar_url,
             "skills": user.skills or [],
             "experience_years": user.experience_years,
-            "total_assessments": len(assessments),
-            "average_score": sum(a.overall_score for a in assessments) / len(assessments) if assessments else 0
+            "total_assessments": len(assessments_data),
+            "total_scans": len(resume_scans),
+            "total_applications": len(applications),
+            "average_score": (
+                round(sum(a["overall_score"] for a in assessments_data) / len(assessments_data), 1)
+                if assessments_data
+                else 0
+            ),
         }
-        
+
         suggestions_data = {
             "suggestions": [
                 "Upload your resume and compare it with a job description.",
                 "Get tailored advice on skills and format improvements.",
-                "Boost ATS compatibility with clear resume structure."
+                "Boost ATS compatibility with clear resume structure.",
             ]
         }
 
-        last_resume = None
+        # Prefer latest standalone scan (fallback to latest resume overall) for restoring dashboard state
+        latest_scan = None
         if user_resumes:
-            # Sort by id to find the latest
-            sorted_resumes = sorted(user_resumes, key=lambda r: r.id)
-            last_resume = sorted_resumes[-1]
+            standalone = [r for r in user_resumes if r.jd_id is None]
+            latest_scan = standalone[0] if standalone else user_resumes[0]
 
-        if last_resume:
-            ats_result = (last_resume.analysis_data or {}).get("ats_result", last_resume.analysis_data or {})
-            suggestions_list = ats_result.get("suggestions")
+        dashboard_state = None
+        if latest_scan:
+            analysis_data = latest_scan.analysis_data or {}
+            ats_result = analysis_data.get("ats_result", analysis_data)
+            matching_skills_names = get_skill_names(latest_scan.matching_skills or ats_result.get("matching_skills"))
+            missing_skills_names = get_skill_names(latest_scan.missing_skills or ats_result.get("missing_skills"))
+            partial_matches_names = get_skill_names(ats_result.get("partial_matches"))
+
+            suggestions_list = ats_result.get("suggestions") or []
             if not suggestions_list:
-                suggestions_list = [s.get("reason", s.get("requirement", "")) if isinstance(s, dict) else str(s) for s in (last_resume.missing_skills or [])]
+                suggestions_list = [
+                    s.get("reason", s.get("requirement", "")) if isinstance(s, dict) else str(s)
+                    for s in (latest_scan.missing_skills or [])
+                ]
             if not suggestions_list:
                 suggestions_list = ["Resume analysed. Ready for next assessment."]
 
             suggestions_data = {
-                "missing_skills": last_resume.missing_skills or [],
-                "matching_skills": last_resume.matching_skills or [],
-                "ats_score": last_resume.ats_score or 0.0,
-                "file_name": last_resume.file_name,
-                "suggestions": suggestions_list
+                "missing_skills": latest_scan.missing_skills or [],
+                "matching_skills": latest_scan.matching_skills or [],
+                "partial_matches": ats_result.get("partial_matches") or [],
+                "ats_score": latest_scan.ats_score or 0.0,
+                "file_name": latest_scan.file_name,
+                "suggestions": suggestions_list,
             }
-            
-        dashboard_state = None
-        if last_resume:
-            analysis_data = last_resume.analysis_data or {}
-            ats_result = analysis_data.get("ats_result", analysis_data)
-            
-            # Map skills to list of strings
-            def get_skill_requirements(skills_list):
-                result = []
-                for s in skills_list:
-                    if isinstance(s, dict):
-                        req = s.get("requirement") or s.get("skill") or ""
-                    else:
-                        req = str(s)
-                    if req:
-                        result.append(req)
-                return result
 
-            matching_skills_names = get_skill_requirements(last_resume.matching_skills or [])
-            missing_skills_names = get_skill_requirements(last_resume.missing_skills or [])
-            
-            suggestions_list = ats_result.get("suggestions")
-            if not suggestions_list:
-                suggestions_list = [s.get("reason", s.get("requirement", "")) if isinstance(s, dict) else str(s) for s in (last_resume.missing_skills or [])]
-            if not suggestions_list:
-                suggestions_list = ["Resume analysed. Ready for next assessment."]
+            raw_breakdown = ats_result.get("breakdown")
+            if not raw_breakdown and latest_scan.ats_score:
+                raw_breakdown = {
+                    "skillMatch": int(latest_scan.ats_score),
+                    "experience": None,
+                    "keywords": None,
+                    "formatting": None,
+                }
 
             dashboard_state = {
-                "resumeName": last_resume.file_name,
-                "resumeText": ats_result.get("resume_text") or "Resume text is stored under candidate profile.",
-                "jobDescription": ats_result.get("jd_text") or "Last analyzed job requirements.",
+                "resumeId": latest_scan.id,
+                "resumeName": latest_scan.file_name,
+                "resumeText": ats_result.get("resume_text") or "",
+                "resumeUrl": f"/api/recruiter/resume/{latest_scan.id}/download",
+                "uploadedAt": latest_scan.uploaded_at.isoformat() if latest_scan.uploaded_at else None,
+                "jobTitle": ats_result.get("job_title") or "Resume ATS Scan",
+                "jobDescription": ats_result.get("jd_text") or "",
                 "analysisResult": {
-                    "finalScore": last_resume.ats_score,
-                    "ats_score": last_resume.ats_score,
-                    "breakdown": ats_result.get("breakdown", {
-                        "skillMatch": int(last_resume.ats_score * 0.9),
-                        "experience": int(last_resume.ats_score * 0.85),
-                        "keywords": int(last_resume.ats_score * 0.95),
-                        "formatting": 90
-                    }),
+                    "finalScore": latest_scan.ats_score or 0.0,
+                    "ats_score": latest_scan.ats_score or 0.0,
+                    "breakdown": raw_breakdown or {},
                     "matchingSkills": matching_skills_names,
+                    "partialMatches": partial_matches_names,
                     "missingSkills": missing_skills_names,
-                    "suggestions": suggestions_list
-                }
+                    "suggestions": suggestions_list,
+                    "summary": ats_result.get("summary") or "",
+                },
             }
-            
+
         return {
             "profile": profile_data,
-            "history": history_data,
+            "history": assessments_data,
+            "assessments": assessments_data,
+            "resume_scans": resume_scans,
+            "applications": applications,
             "suggestions": suggestions_data,
-            "dashboard_state": dashboard_state
+            "dashboard_state": dashboard_state,
         }
     finally:
         db.close()
