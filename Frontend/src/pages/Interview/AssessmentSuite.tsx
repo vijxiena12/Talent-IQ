@@ -557,6 +557,17 @@ function TestStep({ sessionId, data, resumeId, interviewAnswers, onComplete }: {
 
       {/* Test Area */}
       <div className="lg:col-span-2 space-y-8">
+        {assessment.is_fallback && (
+          <div className="p-4 rounded-2xl bg-amber-50 border-2 border-amber-300 flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-amber-600 mt-0.5 shrink-0" />
+            <div>
+              <p className="text-sm font-bold text-amber-900">Static Fallback Assessment</p>
+              <p className="text-xs text-amber-700 mt-0.5">
+                {assessment.fallback_reason || "Local AI question generator was unavailable; showing standardized assessment questions."}
+              </p>
+            </div>
+          </div>
+        )}
         <div className="space-y-6">
           <div className="flex items-center justify-between">
             <h2 className="text-2xl font-black text-slate-900 flex items-center gap-3">

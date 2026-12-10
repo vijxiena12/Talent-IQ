@@ -31,8 +31,6 @@ def _resolve_model():
         pass
     return default_model
 
-MODEL = _resolve_model()
-
 def _analyze_filler_words(answers: List[dict]) -> dict:
     fillers = ["um", "ah", "uh", "like", "you know", "actually", "basically"]
     count = 0
@@ -60,9 +58,10 @@ def _analyze_filler_words(answers: List[dict]) -> dict:
     }
 
 
-def _ollama_generate(prompt: str) -> str:
+def _ollama_generate(prompt: str, model: str | None = None) -> str:
+    target_model = model or _resolve_model()
     payload = {
-        "model": MODEL,
+        "model": target_model,
         "prompt": prompt,
         "stream": False,
         "options": {
@@ -73,7 +72,7 @@ def _ollama_generate(prompt: str) -> str:
     try:
         resp = requests.post(OLLAMA_URL, json=payload, timeout=300)
         if resp.status_code == 404:
-            raise RuntimeError(f"[agent_5] Model '{MODEL}' not found. Run: ollama pull {MODEL}")
+            raise RuntimeError(f"[agent_5] Model '{target_model}' not found. Run: ollama pull {target_model}")
         resp.raise_for_status()
         return resp.json().get("response", "").strip()
     except requests.exceptions.ConnectionError:
@@ -131,10 +130,11 @@ def run(answers: List[dict]) -> dict:
 
     voice_stats = _analyze_filler_words(answers)
     prompt = _build_prompt(answers)
-    logger.info(f"Evaluating interview answers via {MODEL}...")
+    model = _resolve_model()
+    logger.info(f"Evaluating interview answers via {model}...")
     
     try:
-        raw = _ollama_generate(prompt)
+        raw = _ollama_generate(prompt, model=model)
         clean = raw.replace("```json", "").replace("```", "").strip()
         start = clean.find("{")
         end = clean.rfind("}") + 1
@@ -151,6 +151,7 @@ def run(answers: List[dict]) -> dict:
 
         data["interview_score"] = score
         data["voice_analysis"] = voice_stats
+        data["is_fallback"] = False
         return data
 
     except Exception as e:
@@ -162,4 +163,5 @@ def run(answers: List[dict]) -> dict:
             "areas_for_improvement": ["Need more detailed technical responses"],
             "technical_accuracy": "Evaluation unavailable (fallback scoring applied).",
             "voice_analysis": voice_stats,
+            "is_fallback": True,
         }

@@ -63,6 +63,8 @@ class DSAQuestion(BaseModel):
 class AssessmentData(BaseModel):
     mcqs: List[MCQQuestion]
     dsa: DSAQuestion
+    is_fallback: bool = False
+    fallback_reason: Optional[str] = None
 
 class ScreenerOutput(BaseModel):
     ats_result: ATSResult

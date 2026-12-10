@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir pytest
 
 WORKDIR /app
 
+COPY sandbox_runner.py /app/sandbox_runner.py
 COPY sandbox_entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/sandbox_entrypoint.sh
 

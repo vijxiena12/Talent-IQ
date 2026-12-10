@@ -269,11 +269,12 @@ class CodeExecuteRequest(BaseModel):
     code: str
     language: str
     test_cases: List[dict]
+    entry_function: Optional[str] = None
 
 @router.post("/code/execute")
 def execute_code_endpoint(req: CodeExecuteRequest, current_user: User = Depends(get_current_user)):
     logger.info(f"Executing code for language: {req.language}")
-    result = execute_code(req.code, req.language, req.test_cases)
+    result = execute_code(req.code, req.language, req.test_cases, entry_function=req.entry_function)
     return result
 
 class AssessmentSubmitRequest(BaseModel):
