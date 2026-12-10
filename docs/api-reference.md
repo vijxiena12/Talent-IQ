@@ -21,16 +21,21 @@ All authenticated endpoints require `Authorization: Bearer <jwt_token>`.
 | `POST` | `/api/auth/google` | — | Disabled (`501 Not Implemented`; unverified email-only login removed). |
 | `PUT` | `/api/user/profile` | JWT | Update authenticated user's profile metadata. |
 | `POST` | `/api/user/change-password` | JWT | Verify current password and update password for authenticated user. |
-| `GET` | `/api/user/dashboard` | JWT | Return authenticated user's profile summary, history, suggestions, and `dashboard_state`. |
+| `GET` | `/api/user/dashboard` | JWT | Return profile summary, separated `assessments`, `resume_scans`, `applications`, suggestions, and restored `dashboard_state`. |
 
 ## Candidate & Assessment (`app/api/candidate.py`)
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/individual/profile` | JWT | Return parsed profile from the candidate's latest uploaded resume. |
+| `GET` | `/api/individual/profile` | JWT | Return genuine candidate profile merged from user fields and latest uploaded resume. |
+| `PUT` | `/api/individual/profile` | JWT | Update editable candidate profile fields (`full_name`, `title`, `location`, `phone`, `summary`, `skills`, `experience`, `projects`). |
+| `POST` | `/api/individual/sync-resume` | JWT | Re-parse the candidate's latest uploaded resume file to refresh extracted profile fields. |
 | `GET` | `/api/individual/history` | JWT | Return completed `Assessment` records for the authenticated user. |
+| `GET` | `/api/individual/applications` | JWT | Return all submitted job applications (`jd_id` populated) with status and ATS match details. |
 | `GET` | `/api/individual/resume-suggestions` | JWT | Return matched/missing skills and ATS score from the user's latest resume. |
-| `POST` | `/api/individual/apply` | JWT | Submit a resume PDF against a specific `job_id` and compute ATS match. |
-| `POST` | `/api/assessment/analyze` | JWT | Run ATS analysis + breakdown + LLM/heuristic suggestions on an uploaded resume and JD. |
+| `POST` | `/api/jobs/{job_id}/preview-match` | JWT | Preview ATS compatibility for a job using an uploaded file or latest saved resume before applying. |
+| `POST` | `/api/individual/apply` | JWT | Upload a resume (`.pdf`, `.docx`, `.txt`) to apply for a `job_id`, persist the file permanently, and compute ATS match. |
+| `POST` | `/api/individual/apply-existing` | JWT | Apply to a `job_id` using the candidate's existing saved resume. |
+| `POST` | `/api/assessment/analyze` | JWT | Run ATS analysis + breakdown + LLM/heuristic suggestions on an uploaded `.pdf`/`.docx`/`.txt` resume and JD. |
 | `POST` | `/api/code/execute` | JWT | Execute Python or C++ code against test cases inside the Docker sandbox. |
 | `POST` | `/api/individual/submit-assessment` | JWT | Run Agent 5 interview evaluation, compute authoritative integrity + technical scores, and save `Assessment`. |
 
@@ -39,6 +44,7 @@ All authenticated endpoints require `Authorization: Bearer <jwt_token>`.
 | :--- | :--- | :--- | :--- |
 | `POST` | `/api/screen` | JWT | Run full ATS + Agent 2 + Agent 1 + Agent 4 screening pipeline and create a proctoring `session_id`. |
 | `POST` | `/api/proctor` | JWT (Owner) | Analyze a base64 webcam frame via YOLOv8n + MediaPipe + per-session `BehaviorEngine`. |
+| `POST` | `/api/proctor/event` | JWT (Owner) | Log browser integrity events (tab switch, focus blur, copy/paste) into the active proctoring session. |
 | `GET` | `/api/results/{session_id}` | JWT (Owner / Recruiter) | Return screener data, integrity logs, behavioral summary, and unified scores. |
 | `WS` | `/api/ws/progress/{session_id}` | WebSocket | Progress socket endpoint for session updates. |
 

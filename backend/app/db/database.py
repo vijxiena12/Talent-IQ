@@ -3,7 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 from pydantic import BaseModel
 from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, JSON, Boolean
@@ -25,6 +25,16 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # Lightweight idempotent column migration for existing SQLite databases
+    try:
+        with engine.begin() as conn:
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()}
+            if "phone" not in cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN phone VARCHAR"))
+            if "headline" not in cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN headline VARCHAR"))
+    except Exception:
+        pass
 
 
 class SessionLog(Base):
@@ -49,6 +59,8 @@ class User(Base):
     full_name = Column(String, nullable=True)
     bio = Column(Text, nullable=True)
     location = Column(String, nullable=True)
+    phone = Column(String, nullable=True)
+    headline = Column(String, nullable=True)
     avatar_url = Column(String, nullable=True)
     skills = Column(JSON, default=list)
     experience_years = Column(Integer, default=0)
@@ -396,6 +408,8 @@ def update_user_profile(user_id, data):
             if 'email' in data: user.email = data['email']
             if 'bio' in data: user.bio = data['bio']
             if 'location' in data: user.location = data['location']
+            if 'phone' in data: user.phone = data['phone']
+            if 'headline' in data: user.headline = data['headline']
             if 'avatar_url' in data: user.avatar_url = data['avatar_url']
             if 'skills' in data: user.skills = data['skills']
             if 'experience_years' in data: user.experience_years = data['experience_years']

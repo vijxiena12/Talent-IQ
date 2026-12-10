@@ -1,10 +1,12 @@
+import os
+import shutil
+import uuid
+from pathlib import Path
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Header, Query, Depends
 from pydantic import BaseModel
-from typing import List, Optional
-import tempfile, os
-from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-from app.db.database import SessionLocal, User, Assessment, JobDescription, get_assessments_by_user, create_assessment, create_resume
+from app.db.database import SessionLocal, User, Assessment, JobDescription, Resume, get_assessments_by_user, create_assessment, create_resume
 from app.services.api_utils import get_session, update_session
 from app.sandbox.code_executor import execute_code
 from app.core.dependencies import get_session_behavior_engine
@@ -85,6 +87,66 @@ def clean_skills_list(skills_list):
                 cleaned.append(s_str)
     return cleaned
 
+def _build_profile_response(user: User, last_resume: Optional[Resume]) -> dict:
+    """Assemble genuine candidate profile from user record + latest uploaded resume."""
+    analysis_data = (last_resume.analysis_data or {}) if last_resume else {}
+    saved_profile = dict(analysis_data.get("profile_data") or {})
+
+    # Scrub legacy fabricated defaults if present in older DB rows
+    def _clean_legacy_val(val: Optional[str], fake_values: tuple) -> Optional[str]:
+        if not val:
+            return None
+        if str(val).strip() in fake_values:
+            return None
+        return str(val).strip()
+
+    location = user.location or _clean_legacy_val(saved_profile.get("location"), ("San Francisco, CA", "GitHub, VS"))
+    phone = user.phone or _clean_legacy_val(saved_profile.get("phone"), ("+1 (555) 000-0000",))
+    name = user.full_name or _clean_legacy_val(saved_profile.get("name"), ("Candidate User",))
+    title = user.headline or _clean_legacy_val(saved_profile.get("title"), ("Full Stack Engineer",))
+    summary = user.bio or _clean_legacy_val(saved_profile.get("summary"), ("Technical professional.",))
+
+    raw_skills = user.skills if (user.skills and len(user.skills) > 0) else (saved_profile.get("skills") or [])
+    cleaned_skills = clean_skills_list(raw_skills)
+
+    # Filter out old fabricated fallback entries from pre-Phase-4 DB records
+    raw_exp = saved_profile.get("experience") or []
+    clean_exp = [
+        exp for exp in raw_exp
+        if isinstance(exp, dict)
+        and not (exp.get("role") == "Software Developer" and exp.get("company") == "Enterprise Tech")
+    ]
+    raw_proj = saved_profile.get("projects") or []
+    clean_proj = [
+        proj for proj in raw_proj
+        if isinstance(proj, dict)
+        and proj.get("title") != "TalentIQ AI Platform Integration"
+    ]
+
+    profile_payload = {
+        "name": name,
+        "title": title,
+        "location": location,
+        "email": user.email,
+        "phone": phone,
+        "summary": summary,
+        "skills": cleaned_skills,
+        "experience": clean_exp,
+        "projects": clean_proj,
+        "experience_years": user.experience_years or saved_profile.get("experience_years") or 0,
+        "ats_score": last_resume.ats_score if last_resume else None,
+        "resume_id": last_resume.id if last_resume else None,
+        "resume_file_name": last_resume.file_name if last_resume else None,
+        "uploaded_at": last_resume.uploaded_at.isoformat() if (last_resume and last_resume.uploaded_at) else None,
+        "resume_url": f"/api/recruiter/resume/{last_resume.id}/download" if last_resume else None,
+    }
+    return {
+        "has_profile": bool(last_resume or user.full_name or user.bio or user.location or user.phone or user.headline or (user.skills and len(user.skills) > 0)),
+        "has_resume": bool(last_resume),
+        "profile": profile_payload,
+    }
+
+
 @router.get("/individual/profile")
 def get_profile(current_user: User = Depends(get_current_user)):
     resolved_id = current_user.id
@@ -94,44 +156,156 @@ def get_profile(current_user: User = Depends(get_current_user)):
         user = db.query(User).filter(User.id == resolved_id).first()
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
-            
-        from app.db.database import Resume
-        last_resume = db.query(Resume).filter(Resume.candidate_email == user.email).order_by(Resume.uploaded_at.desc()).first()
+
+        last_resume = (
+            db.query(Resume)
+            .filter((Resume.candidate_id == resolved_id) | (Resume.candidate_email == user.email))
+            .order_by(Resume.uploaded_at.desc(), Resume.id.desc())
+            .first()
+        )
+        return _build_profile_response(user, last_resume)
+    finally:
+        db.close()
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    full_name: Optional[str] = None
+    title: Optional[str] = None
+    location: Optional[str] = None
+    phone: Optional[str] = None
+    summary: Optional[str] = None
+    skills: Optional[List[str]] = None
+    experience_years: Optional[int] = None
+    experience: Optional[List[Dict[str, Any]]] = None
+    projects: Optional[List[Dict[str, Any]]] = None
+
+
+@router.put("/individual/profile")
+def update_individual_profile(req: ProfileUpdateRequest, current_user: User = Depends(get_current_user)):
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == current_user.id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        if req.full_name is not None or req.name is not None:
+            user.full_name = (req.full_name if req.full_name is not None else req.name) or None
+        if req.title is not None:
+            user.headline = req.title.strip() or None
+        if req.location is not None:
+            user.location = req.location.strip() or None
+        if req.phone is not None:
+            user.phone = req.phone.strip() or None
+        if req.summary is not None:
+            user.bio = req.summary.strip() or None
+        if req.skills is not None:
+            user.skills = clean_skills_list(req.skills)
+        if req.experience_years is not None:
+            user.experience_years = max(0, int(req.experience_years))
+
+        last_resume = (
+            db.query(Resume)
+            .filter((Resume.candidate_id == user.id) | (Resume.candidate_email == user.email))
+            .order_by(Resume.uploaded_at.desc(), Resume.id.desc())
+            .first()
+        )
+        if last_resume and (req.experience is not None or req.projects is not None or req.title is not None or req.location is not None or req.phone is not None or req.summary is not None or req.skills is not None):
+            analysis = dict(last_resume.analysis_data or {})
+            profile_data = dict(analysis.get("profile_data") or {})
+            if req.full_name is not None or req.name is not None:
+                profile_data["name"] = user.full_name
+            if req.title is not None:
+                profile_data["title"] = user.headline
+            if req.location is not None:
+                profile_data["location"] = user.location
+            if req.phone is not None:
+                profile_data["phone"] = user.phone
+            if req.summary is not None:
+                profile_data["summary"] = user.bio
+            if req.skills is not None:
+                profile_data["skills"] = user.skills
+            if req.experience is not None:
+                profile_data["experience"] = req.experience
+            if req.projects is not None:
+                profile_data["projects"] = req.projects
+            analysis["profile_data"] = profile_data
+            last_resume.analysis_data = analysis
+
+        db.commit()
+        db.refresh(user)
+        if last_resume:
+            db.refresh(last_resume)
+        return _build_profile_response(user, last_resume)
+    finally:
+        db.close()
+
+
+@router.post("/individual/sync-resume")
+def sync_profile_from_resume(current_user: User = Depends(get_current_user)):
+    """Re-parse the candidate's latest uploaded resume to refresh extracted profile fields."""
+    from app.services.extractor import extract_resume_text, chunk_resume, extract_skills
+    from app.services.profile_parser import build_genuine_profile_data
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == current_user.id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        last_resume = (
+            db.query(Resume)
+            .filter((Resume.candidate_id == user.id) | (Resume.candidate_email == user.email))
+            .order_by(Resume.uploaded_at.desc(), Resume.id.desc())
+            .first()
+        )
         if not last_resume:
-            return {"has_profile": False, "profile": None}
-            
-        analysis_data = last_resume.analysis_data or {}
-        # Try to get the saved profile_data
-        profile_data = analysis_data.get("profile_data")
-        if not profile_data:
-            # Fallback dynamic build
-            profile_data = {
-                "name": user.full_name or user.email.split("@")[0].title(),
-                "title": analysis_data.get("job_title", "Software Engineer"),
-                "location": user.location or "San Francisco, CA",
-                "email": user.email,
-                "phone": "+1 (555) 000-0000",
-                "summary": analysis_data.get("summary", "Technical professional."),
-                "skills": clean_skills_list(user.skills or []),
-                "experience": [],
-                "projects": [],
-                "ats_score": last_resume.ats_score,
-                "resume_url": f"/api/recruiter/resume/{last_resume.id}/download"
-            }
+            raise HTTPException(status_code=404, detail="No uploaded resume found to sync from. Upload a resume first.")
+
+        raw_text = ""
+        if last_resume.file_path and os.path.exists(last_resume.file_path):
+            raw_text = extract_resume_text(last_resume.file_path)
         else:
-            # ensure resume_url is present
-            profile_data["resume_url"] = f"/api/recruiter/resume/{last_resume.id}/download"
-            # Fall back to user.skills if profile_data has empty skills
-            raw_skills = profile_data.get("skills")
-            if not raw_skills:
-                raw_skills = user.skills or []
-            profile_data["skills"] = clean_skills_list(raw_skills)
-            # Fall back to user.location if profile location is missing or a false positive
-            loc = profile_data.get("location")
-            if not loc or loc == "GitHub, VS":
-                profile_data["location"] = user.location or "San Francisco, CA"
-            
-        return {"has_profile": True, "profile": profile_data}
+            analysis = last_resume.analysis_data or {}
+            raw_text = analysis.get("resume_text") or analysis.get("ats_result", {}).get("resume_text") or ""
+
+        if not raw_text.strip():
+            raise HTTPException(status_code=400, detail="Stored resume text could not be read for syncing.")
+
+        chunks = chunk_resume(raw_text)
+        extracted_skills = extract_skills(raw_text)
+
+        # Merge parsed skills with any user-saved skills cleanly
+        merged_skills = clean_skills_list(list(set(extracted_skills) | set(user.skills or [])))
+        user.skills = merged_skills
+
+        analysis = dict(last_resume.analysis_data or {})
+        synced_profile = build_genuine_profile_data(
+            user=user,
+            email=user.email,
+            chunks=chunks,
+            raw_text=raw_text,
+            resume_skills=merged_skills,
+            ats_score=last_resume.ats_score,
+            fallback_summary=analysis.get("summary"),
+            job_title=analysis.get("job_title"),
+        )
+        # Apply newly discovered location/phone if user hasn't set them yet
+        if synced_profile.get("location") and not user.location:
+            user.location = synced_profile["location"]
+        if synced_profile.get("phone") and not user.phone:
+            user.phone = synced_profile["phone"]
+        if synced_profile.get("summary") and not user.bio:
+            user.bio = synced_profile["summary"]
+
+        analysis["profile_data"] = synced_profile
+        analysis["resume_text"] = raw_text
+        last_resume.analysis_data = analysis
+
+        db.commit()
+        db.refresh(user)
+        db.refresh(last_resume)
+        return {"status": "synced", **_build_profile_response(user, last_resume)}
     finally:
         db.close()
 
@@ -174,95 +348,328 @@ def get_resume_suggestions(current_user: User = Depends(get_current_user)):
         "file_name": last_resume.file_name
     }
 
+def _run_ats_pipeline(file_path: str, jd_text: str, job_title: str, scope_prefix: str, jd_id: Optional[int] = None) -> dict:
+    """Shared ATS extraction + ChromaDB indexing + breakdown scoring pipeline."""
+    from app.services.extractor import extract_resume_text, chunk_resume, extract_skills
+    from app.services.vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope
+    from app.services.jd_extractor import _extract_jd_requirements, _extract_resume_skill_items
+    from app.agents import agent_3_validator
+
+    scope_id = f"{scope_prefix}-{uuid.uuid4()}"
+    raw_text = extract_resume_text(file_path)
+    chunks = chunk_resume(raw_text)
+    with vector_scope(scope_id=scope_id, jd_id=jd_id):
+        store_resume_chunks(chunks)
+        jd_items = _extract_jd_requirements(jd_text)
+        resume_items = _extract_resume_skill_items(chunks)
+        resume_skills = extract_skills(" ".join([c.content for c in chunks]) or raw_text)
+        store_skills(resume_skills, "resume")
+        store_skills(jd_items, "jd")
+        store_jd_requirements_tagged(jd_items, resume_items, job_title)
+        ats = agent_3_validator.run(jd_text)
+
+    scores = calculate_dynamic_scores(raw_text, ats, jd_text, job_title)
+    result_data = {
+        "ats_score": scores["ats_score"],
+        "matching_skills": [
+            {"requirement": s.requirement, "skill": s.requirement, "similarity_score": s.similarity_score}
+            for s in ats.matching_skills
+        ],
+        "missing_skills": [
+            {"requirement": s.requirement, "reason": "Missing skill requirement.", "similarity_score": s.similarity_score}
+            for s in ats.missing_skills
+        ],
+        "partial_matches": [
+            {"requirement": s.requirement, "skill": s.requirement, "similarity_score": s.similarity_score}
+            for s in ats.partial_matches
+        ],
+        "summary": ats.summary,
+        "breakdown": {
+            "skillMatch": scores["skillMatch"],
+            "experience": scores["experience"],
+            "keywords": scores["keywords"],
+            "formatting": scores["formatting"],
+        },
+        "suggestions": scores["suggestions"],
+        "jd_text": jd_text,
+        "job_title": job_title,
+        "resume_text": raw_text,
+    }
+    return {
+        "scope_id": scope_id,
+        "raw_text": raw_text,
+        "chunks": chunks,
+        "resume_skills": resume_skills,
+        "ats": ats,
+        "result_data": result_data,
+    }
+
+
+def _persist_resume_upload(filename: Optional[str], contents: bytes) -> Path:
+    data_dir = Path(__file__).resolve().parents[2] / "data" / "resumes"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(filename or "resume.pdf").name
+    dest_path = data_dir / f"{uuid.uuid4().hex[:12]}_{safe_name}"
+    dest_path.write_bytes(contents)
+    return dest_path
+
+
+@router.get("/individual/applications")
+def get_my_applications(current_user: User = Depends(get_current_user)):
+    """Return all job applications submitted by the authenticated candidate."""
+    from sqlalchemy.orm import joinedload
+
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(Resume)
+            .options(joinedload(Resume.job))
+            .filter(
+                Resume.jd_id.isnot(None),
+                (Resume.candidate_id == current_user.id) | (Resume.candidate_email == current_user.email),
+            )
+            .order_by(Resume.uploaded_at.desc(), Resume.id.desc())
+            .all()
+        )
+        return [
+            {
+                "id": r.id,
+                "job_id": r.jd_id,
+                "job_title": r.job.title if r.job else (r.analysis_data or {}).get("job_title", "Applied Role"),
+                "department": r.job.department if r.job else None,
+                "location": r.job.location if r.job else None,
+                "file_name": r.file_name,
+                "ats_score": r.ats_score or 0.0,
+                "matching_skills": r.matching_skills or [],
+                "missing_skills": r.missing_skills or [],
+                "partial_matches": (r.analysis_data or {}).get("partial_matches", []),
+                "breakdown": (r.analysis_data or {}).get("breakdown", {}),
+                "suggestions": (r.analysis_data or {}).get("suggestions", []),
+                "status": (r.analysis_data or {}).get("application_status", "Screened"),
+                "applied_at": r.uploaded_at.isoformat() if r.uploaded_at else None,
+                "resume_url": f"/api/recruiter/resume/{r.id}/download",
+            }
+            for r in rows
+        ]
+    finally:
+        db.close()
+
+
+@router.post("/jobs/{job_id}/preview-match")
+async def preview_job_match(
+    job_id: int,
+    file: Optional[UploadFile] = File(None),
+    current_user: User = Depends(get_current_user),
+):
+    """Calculate ATS compatibility between candidate resume (uploaded or latest saved) and a job."""
+    db = SessionLocal()
+    try:
+        job = db.query(JobDescription).filter(JobDescription.id == job_id).first()
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        last_resume = (
+            db.query(Resume)
+            .filter((Resume.candidate_id == current_user.id) | (Resume.candidate_email == current_user.email))
+            .order_by(Resume.uploaded_at.desc(), Resume.id.desc())
+            .first()
+        )
+    finally:
+        db.close()
+
+    temp_path: Optional[Path] = None
+    try:
+        if file is not None:
+            contents = await file.read()
+            temp_path = _persist_resume_upload(file.filename, contents)
+            target_path = str(temp_path)
+            used_file_name = file.filename or "resume.pdf"
+        elif last_resume and last_resume.file_path and os.path.exists(last_resume.file_path):
+            target_path = last_resume.file_path
+            used_file_name = last_resume.file_name
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Please upload a resume file or scan a resume on your dashboard first.",
+            )
+
+        pipeline = _run_ats_pipeline(target_path, job.raw_text, job.title, scope_prefix="preview", jd_id=job_id)
+        rd = pipeline["result_data"]
+        return {
+            "job_id": job.id,
+            "job_title": job.title,
+            "file_name": used_file_name,
+            "ats_score": rd["ats_score"],
+            "breakdown": rd["breakdown"],
+            "matching_skills": rd["matching_skills"],
+            "partial_matches": rd["partial_matches"],
+            "missing_skills": rd["missing_skills"],
+            "suggestions": rd["suggestions"],
+            "summary": rd["summary"],
+        }
+    finally:
+        if temp_path and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except Exception:
+                pass
+
+
 @router.post("/individual/apply")
 async def apply_to_job(
     job_id: int = Form(...),
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
 ):
-    """Candidate uploads their resume to apply for a specific job."""
+    """Candidate uploads their resume to apply for a specific job and persists the file permanently."""
+    from app.services.vector_store import tag_scope_metadata
+
     user_id = current_user.id
     logger.info(f"User {user_id} applying to job {job_id} with file: {file.filename}")
 
     db_session = SessionLocal()
-    job = db_session.query(JobDescription).filter(JobDescription.id == job_id).first()
-    candidate = db_session.query(User).filter(User.id == user_id).first()
-    db_session.close()
+    try:
+        job = db_session.query(JobDescription).filter(JobDescription.id == job_id).first()
+        candidate = db_session.query(User).filter(User.id == user_id).first()
+        already = db_session.query(Resume).filter(
+            Resume.jd_id == job_id,
+            (Resume.candidate_id == user_id) | (Resume.candidate_email == (candidate.email if candidate else current_user.email)),
+        ).first()
+    finally:
+        db_session.close()
 
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if not candidate:
         raise HTTPException(status_code=404, detail="User not found")
-
-    # Check already applied
-    from app.db.database import Resume
-    db_check = SessionLocal()
-    already = db_check.query(Resume).filter(
-        Resume.jd_id == job_id,
-        Resume.candidate_email == candidate.email
-    ).first()
-    db_check.close()
     if already:
         raise HTTPException(status_code=409, detail="You have already applied to this job.")
 
-    suffix = Path(file.filename).suffix if file.filename else ".pdf"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(await file.read())
-        tmp_path = tmp.name
+    contents = await file.read()
+    saved_path = _persist_resume_upload(file.filename, contents)
+    success = False
 
     try:
-        import uuid
-        from app.services.extractor import extract_resume, extract_skills
-        from app.services.vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
-        from app.services.jd_extractor import _extract_jd_requirements, _extract_resume_skill_items
-        from app.agents import agent_3_validator
-
-        apply_scope = f"apply-{uuid.uuid4()}"
-        with vector_scope(scope_id=apply_scope, jd_id=job_id):
-            chunks = extract_resume(tmp_path)
-            store_resume_chunks(chunks)
-            jd_items = _extract_jd_requirements(job.raw_text)
-            resume_items = _extract_resume_skill_items(chunks)
-
-            # Extract structured skills from resume and JD
-            resume_skills = extract_skills(" ".join([c.content for c in chunks]))
-            jd_skills = jd_items
-            
-            # Store skills in ChromaDB
-            store_skills(resume_skills, "resume")
-            store_skills(jd_skills, "jd")
-
-            store_jd_requirements_tagged(jd_items, resume_items, job.title)
-            ats = agent_3_validator.run(job.raw_text)
-
-        result_data = {
-            "ats_score": ats.ats_score,
-            "matching_skills": [s.model_dump() if hasattr(s, "model_dump") else s.dict() for s in ats.matching_skills],
-            "missing_skills": [s.model_dump() if hasattr(s, "model_dump") else s.dict() for s in ats.missing_skills],
-        }
+        pipeline = _run_ats_pipeline(str(saved_path), job.raw_text, job.title, scope_prefix="apply", jd_id=job_id)
+        result_data = {**pipeline["result_data"], "application_status": "Screened"}
 
         resume = create_resume(
             candidate_email=candidate.email,
-            file_path=tmp_path,
-            file_name=file.filename or "resume.pdf",
+            file_path=str(saved_path),
+            file_name=file.filename or saved_path.name,
             jd_id=job_id,
             analysis_data=result_data,
         )
-        tag_scope_metadata(apply_scope, resume_id=resume.id, jd_id=job_id)
+        tag_scope_metadata(pipeline["scope_id"], resume_id=resume.id, jd_id=job_id)
+        success = True
 
         return {
             "status": "success",
+            "application_status": "Screened",
             "resume_id": resume.id,
-            "ats_score": ats.ats_score,
-            "matching_count": len(ats.matching_skills),
-            "missing_count": len(ats.missing_skills),
+            "job_id": job_id,
+            "job_title": job.title,
+            "file_name": resume.file_name,
+            "ats_score": result_data["ats_score"],
+            "breakdown": result_data["breakdown"],
+            "matching_skills": result_data["matching_skills"],
+            "partial_matches": result_data["partial_matches"],
+            "missing_skills": result_data["missing_skills"],
+            "suggestions": result_data["suggestions"],
+            "matching_count": len(result_data["matching_skills"]),
+            "missing_count": len(result_data["missing_skills"]),
         }
     except Exception as e:
         logger.error(f"Apply failed: {e}")
         raise HTTPException(status_code=500, detail=f"Application processing failed: {str(e)}")
     finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        if not success and saved_path.exists():
+            try:
+                saved_path.unlink()
+            except Exception:
+                pass
+
+
+@router.post("/individual/apply-existing")
+def apply_with_existing_resume(
+    job_id: int = Form(...),
+    resume_id: Optional[int] = Form(None),
+    current_user: User = Depends(get_current_user),
+):
+    """Apply to a job using the candidate's existing stored resume."""
+    from app.services.vector_store import tag_scope_metadata
+
+    db = SessionLocal()
+    try:
+        job = db.query(JobDescription).filter(JobDescription.id == job_id).first()
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        already = db.query(Resume).filter(
+            Resume.jd_id == job_id,
+            (Resume.candidate_id == current_user.id) | (Resume.candidate_email == current_user.email),
+        ).first()
+        if already:
+            raise HTTPException(status_code=409, detail="You have already applied to this job.")
+
+        if resume_id is not None:
+            source = db.query(Resume).filter(
+                Resume.id == resume_id,
+                (Resume.candidate_id == current_user.id) | (Resume.candidate_email == current_user.email),
+            ).first()
+        else:
+            source = db.query(Resume).filter(
+                (Resume.candidate_id == current_user.id) | (Resume.candidate_email == current_user.email)
+            ).order_by(Resume.uploaded_at.desc(), Resume.id.desc()).first()
+
+        if not source or not source.file_path or not os.path.exists(source.file_path):
+            raise HTTPException(status_code=404, detail="No saved resume file found. Please upload a resume file.")
+
+        src_path = Path(source.file_path)
+        src_name = source.file_name or src_path.name
+    finally:
+        db.close()
+
+    copied_path = _persist_resume_upload(src_name, src_path.read_bytes())
+    success = False
+    try:
+        pipeline = _run_ats_pipeline(str(copied_path), job.raw_text, job.title, scope_prefix="apply", jd_id=job_id)
+        result_data = {**pipeline["result_data"], "application_status": "Screened"}
+
+        resume = create_resume(
+            candidate_email=current_user.email,
+            file_path=str(copied_path),
+            file_name=src_name,
+            jd_id=job_id,
+            analysis_data=result_data,
+        )
+        tag_scope_metadata(pipeline["scope_id"], resume_id=resume.id, jd_id=job_id)
+        success = True
+
+        return {
+            "status": "success",
+            "application_status": "Screened",
+            "resume_id": resume.id,
+            "job_id": job_id,
+            "job_title": job.title,
+            "file_name": resume.file_name,
+            "ats_score": result_data["ats_score"],
+            "breakdown": result_data["breakdown"],
+            "matching_skills": result_data["matching_skills"],
+            "partial_matches": result_data["partial_matches"],
+            "missing_skills": result_data["missing_skills"],
+            "suggestions": result_data["suggestions"],
+            "matching_count": len(result_data["matching_skills"]),
+            "missing_count": len(result_data["missing_skills"]),
+        }
+    except Exception as e:
+        logger.error(f"Apply-existing failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Application processing failed: {str(e)}")
+    finally:
+        if not success and copied_path.exists():
+            try:
+                copied_path.unlink()
+            except Exception:
+                pass
 
 
 class CodeExecuteRequest(BaseModel):
@@ -503,175 +910,59 @@ async def analyze_resume_endpoint(
     job_title: str = Form("Target Role"),
     current_user: User = Depends(get_current_user),
 ):
-    import re
     logger.info(f"Analyzing resume for job title '{job_title}'")
 
     user_id = current_user.id
     db = SessionLocal()
     user = db.query(User).filter(User.id == user_id).first()
     email = user.email if user else current_user.email
-    
-    # 2. Save file persistently
-    import time
-    data_dir = Path(__file__).resolve().parents[2] / "data" / "resumes"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    dest_name = f"{int(time.time())}_{resume.filename or 'resume.pdf'}"
-    dest_path = data_dir / dest_name
-    
-    contents = await resume.read()
-    with open(dest_path, "wb") as f:
-        f.write(contents)
-    tmp_path = str(dest_path)
-    
-    success = False
-        
-    try:
-        import uuid
-        from app.services.vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
-        from app.services.jd_extractor import _extract_jd_requirements, _extract_resume_skill_items
-        from app.services.extractor import extract_resume, extract_text_from_pdf, extract_skills
-        from app.agents import agent_3_validator
-        
-        analyze_scope = f"analyze-{uuid.uuid4()}"
-        with vector_scope(scope_id=analyze_scope):
-            chunks = extract_resume(tmp_path)
-            store_resume_chunks(chunks)
-            
-            raw_text = extract_text_from_pdf(tmp_path)
-            
-            actual_jd = jd or jd_text or "General Skill Assessment"
-            jd_items = _extract_jd_requirements(actual_jd)
-            resume_items = _extract_resume_skill_items(chunks)
 
-            # Extract structured skills from resume and JD
-            resume_skills = extract_skills(" ".join([c.content for c in chunks]))
-            jd_skills = jd_items
-            
-            # Store skills in ChromaDB
-            store_skills(resume_skills, "resume")
-            store_skills(jd_skills, "jd")
-            
-            store_jd_requirements_tagged(jd_items, resume_items, job_title)
-            
-            ats = agent_3_validator.run(actual_jd)
-        
-        # Calculate dynamic breakdown and suggestions
-        scores = calculate_dynamic_scores(raw_text, ats, actual_jd, job_title)
-        
-        # Profile parsing
-        summary_text = ats.summary
-        experience_items = []
-        project_items = []
-        location = user.location if (user and user.location) else "San Francisco, CA"
-        phone = "+1 (555) 000-0000"
-        
-        for c in chunks:
-            if c.section == "summary":
-                summary_text = c.content
-            elif c.section == "experience":
-                blocks = c.content.split("\n\n")
-                for b in blocks:
-                    b_lines = [line.strip() for line in b.split("\n") if line.strip()]
-                    if b_lines:
-                        experience_items.append({
-                            "role": b_lines[0][:60],
-                            "company": b_lines[1][:60] if len(b_lines) > 1 else "Tech Company",
-                            "period": "2021 - Present",
-                            "description": "\n".join(b_lines[2:]) if len(b_lines) > 2 else b
-                        })
-            elif c.section == "projects":
-                blocks = c.content.split("\n\n")
-                for b in blocks:
-                    b_lines = [line.strip() for line in b.split("\n") if line.strip()]
-                    if b_lines:
-                        project_items.append({
-                            "title": b_lines[0][:60],
-                            "description": "\n".join(b_lines[1:]) if len(b_lines) > 1 else b
-                        })
-                        
-        if not experience_items:
-            experience_items = [
-                {
-                    "role": "Software Developer",
-                    "company": "Enterprise Tech",
-                    "period": "2022 - Present",
-                    "description": "Developed features, maintained cloud pipelines, and optimized databases."
-                }
-            ]
-        if not project_items:
-            project_items = [
-                {
-                    "title": "TalentIQ AI Platform Integration",
-                    "description": "Implemented full resume parser, proctored testing suite, and ATS analysis."
-                }
-            ]
-            
-        phone_match = re.search(r"[\+\(]?\d[\d\s\-\(\)]{6,}\d", raw_text)
-        if phone_match:
-            phone = phone_match.group(0)
-            
-        location_matches = re.finditer(r"\b([A-Z][a-zA-Z \t]{1,19},\s*[A-Z][a-zA-Z \t]{1,19}(?:,\s*[A-Z][a-zA-Z \t]{1,19})?)\b", raw_text)
-        for m in location_matches:
-            loc_candidate = m.group(0).strip()
-            loc_lower = loc_candidate.lower()
-            if not any(term in loc_lower for term in [
-                "github", "linkedin", "vscode", "vs code", "visual studio", "api", "framework", "library", 
-                "python", "numpy", "pandas", "react", "node", "skills", "tools", "languages",
-                "sql", "typescript", "javascript", "c++", "c#", "java", "html", "css", "git", "docker", 
-                "kubernetes", "aws", "gcp", "azure", "database", "mongodb", "postgresql", "mysql"
-            ]):
-                location = " ".join([line.strip() for line in loc_candidate.split("\n") if line.strip()])
-                break
-            
-        profile_data = {
-            "name": user.full_name if (user and user.full_name) else email.split("@")[0].title(),
-            "title": job_title,
-            "location": location,
-            "email": email,
-            "phone": phone,
-            "summary": summary_text,
-            "skills": resume_skills,
-            "experience": experience_items,
-            "projects": project_items,
-            "ats_score": scores["ats_score"]
-        }
-        
-        result_data = {
-            "ats_score": scores["ats_score"],
-            "matching_skills": [{"requirement": s.requirement, "skill": s.requirement, "similarity_score": s.similarity_score} for s in ats.matching_skills],
-            "missing_skills": [{"requirement": s.requirement, "reason": "Missing skill requirement.", "similarity_score": s.similarity_score} for s in ats.missing_skills],
-            "partial_matches": [{"requirement": s.requirement, "skill": s.requirement, "similarity_score": s.similarity_score} for s in ats.partial_matches],
-            "summary": ats.summary,
-            "breakdown": {
-                "skillMatch": scores["skillMatch"],
-                "experience": scores["experience"],
-                "keywords": scores["keywords"],
-                "formatting": scores["formatting"]
-            },
-            "suggestions": scores["suggestions"],
-            "profile_data": profile_data,
-            "jd_text": actual_jd,
-            "job_title": job_title,
-            "resume_text": raw_text
-        }
-        
-        # 3. Create resume in db
+    contents = await resume.read()
+    dest_path = _persist_resume_upload(resume.filename, contents)
+    tmp_path = str(dest_path)
+    success = False
+
+    try:
+        from app.services.vector_store import tag_scope_metadata
+        from app.services.profile_parser import build_genuine_profile_data
+
+        actual_jd = jd or jd_text or "General Skill Assessment"
+        pipeline = _run_ats_pipeline(tmp_path, actual_jd, job_title, scope_prefix="analyze")
+        ats = pipeline["ats"]
+        raw_text = pipeline["raw_text"]
+        chunks = pipeline["chunks"]
+        resume_skills = pipeline["resume_skills"]
+        result_data = dict(pipeline["result_data"])
+
+        profile_data = build_genuine_profile_data(
+            user=user,
+            email=email,
+            chunks=chunks,
+            raw_text=raw_text,
+            resume_skills=resume_skills,
+            ats_score=result_data["ats_score"],
+            fallback_summary=ats.summary,
+            job_title=job_title,
+        )
+        result_data["profile_data"] = profile_data
+
         resume_obj = create_resume(
             candidate_email=email,
             file_path=tmp_path,
-            file_name=resume.filename or "resume.pdf",
+            file_name=resume.filename or dest_path.name,
             jd_id=None,
-            analysis_data=result_data
+            analysis_data=result_data,
         )
-        tag_scope_metadata(analyze_scope, resume_id=resume_obj.id)
-        
-        # 4. If user is logged in, also update their skills, location, and full_name in user table if empty
+        tag_scope_metadata(pipeline["scope_id"], resume_id=resume_obj.id)
+
         if user:
-            user.skills = list(sorted(set(resume_skills)))
-            if not user.full_name:
-                user.full_name = email.split("@")[0].title()
-            if location and not user.location:
-                user.location = location
+            user.skills = clean_skills_list(list(set(user.skills or []) | set(resume_skills)))
+            if profile_data.get("location") and not user.location:
+                user.location = profile_data["location"]
+            if profile_data.get("phone") and not user.phone:
+                user.phone = profile_data["phone"]
+            if profile_data.get("summary") and not user.bio:
+                user.bio = profile_data["summary"]
             db.commit()
             db.refresh(user)
 
@@ -679,6 +970,7 @@ async def analyze_resume_endpoint(
         return {
             "status": "success",
             "resume_id": resume_obj.id,
+            "resume_url": f"/api/recruiter/resume/{resume_obj.id}/download",
             "analysis": result_data,
             "ats_result": result_data,
             "assessment": {
@@ -686,9 +978,9 @@ async def analyze_resume_endpoint(
                 "dsa": {
                     "title": "Coding Assessment",
                     "description": "General code optimization challenge.",
-                    "base_code": ""
-                }
-            }
+                    "base_code": "",
+                },
+            },
         }
     except Exception as e:
         logger.error(f"Analyze resume failed: {e}")
