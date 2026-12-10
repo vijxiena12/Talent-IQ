@@ -7,7 +7,7 @@ from pathlib import Path
 from database import SessionLocal, User, Assessment, JobDescription, get_assessments_by_user, create_assessment, create_resume
 from api_utils import get_session, update_session
 from code_executor import execute_code
-from dependencies import get_detectors
+from dependencies import get_session_behavior_engine
 import agent_5_interview_evaluator
 from logger import logger
 from routers.auth import resolve_user_id
@@ -295,7 +295,7 @@ class AssessmentSubmitRequest(BaseModel):
     mcq_score: float
     dsa_code: str
     dsa_feedback: dict
-    integrity_score: float
+    integrity_score: Optional[float] = None
 
 @router.post("/individual/submit-assessment")
 def submit_assessment(req: AssessmentSubmitRequest):
@@ -308,20 +308,25 @@ def submit_assessment(req: AssessmentSubmitRequest):
         except Exception as e:
             logger.error(f"[submit-assessment] Interview evaluation failed: {e}")
             mock_interview_feedback = {
+                "interview_score": 0.0,
                 "overall_impression": "Evaluation unavailable.",
                 "strengths": [],
                 "areas_for_improvement": ["Unable to evaluate interview answers."],
                 "technical_accuracy": "N/A"
             }
 
-    # Save feedback to session
+    # Authoritative integrity score from persisted session proctoring logs
     session = get_session(req.session_id)
-    if session:
-        update_session(req.session_id, "mock_interview_feedback", mock_interview_feedback)
-        update_session(req.session_id, "dsa_feedback", req.dsa_feedback)
+    if session is not None:
+        suspicion = float(session.get("suspicion_score") or 0.0)
+        authoritative_integrity = round(max(0.0, min(100.0, 100.0 - suspicion)), 1)
+    elif req.integrity_score is not None:
+        authoritative_integrity = round(max(0.0, min(100.0, float(req.integrity_score))), 1)
+    else:
+        authoritative_integrity = 100.0
 
     # Get behavior summary from session-isolated rules engine (active session)
-    _, _, _, rules_obj = get_detectors(req.session_id)
+    rules_obj = get_session_behavior_engine(req.session_id)
     behavior_summary = (session.get("behavior_summary") if session else None) or rules_obj.get_behavior_summary()
 
     assessment = create_assessment(
@@ -330,12 +335,28 @@ def submit_assessment(req: AssessmentSubmitRequest):
         mcq_score=req.mcq_score,
         dsa_code=req.dsa_code,
         dsa_feedback=req.dsa_feedback,
-        integrity_score=req.integrity_score,
+        integrity_score=authoritative_integrity,
         behavior_summary=behavior_summary,
         interview_feedback=mock_interview_feedback
     )
 
-    return {"status": "success", "assessment_id": assessment.id}
+    dsa_score = (assessment.dsa_feedback or {}).get("score", 0.0)
+    interview_score = (assessment.interview_feedback or {}).get("interview_score", 0.0)
+    scores_payload = {
+        "mcq_score": assessment.mcq_score,
+        "dsa_score": dsa_score,
+        "interview_score": interview_score,
+        "technical_score": assessment.overall_score,
+        "overall_score": assessment.overall_score,
+        "integrity_score": assessment.integrity_score,
+    }
+
+    if session:
+        update_session(req.session_id, "mock_interview_feedback", mock_interview_feedback)
+        update_session(req.session_id, "dsa_feedback", assessment.dsa_feedback)
+        update_session(req.session_id, "scores", scores_payload)
+
+    return {"status": "success", "assessment_id": assessment.id, "scores": scores_payload}
 
 def generate_llm_suggestions(resume_text: str, jd_text: str, matching_skills: list, missing_skills: list) -> list:
     import requests

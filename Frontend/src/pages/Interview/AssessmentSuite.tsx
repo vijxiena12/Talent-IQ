@@ -447,6 +447,7 @@ function TestStep({ sessionId, data, resumeId, interviewAnswers, onComplete }: {
   const [codeOutput, setCodeOutput] = useState<any>(null)
   const [codeLoading, setCodeLoading] = useState(false)
   const [isFinalizing, setIsFinalizing] = useState(false)
+  const [liveSuspicionScore, setLiveSuspicionScore] = useState<number>(0)
 
   const assessment = data.assessment
   if (!assessment) return <div className="text-center p-12">No assessment data found.</div>
@@ -497,6 +498,8 @@ function TestStep({ sessionId, data, resumeId, interviewAnswers, onComplete }: {
       const userStr = localStorage.getItem("user")
       const userId = userStr ? JSON.parse(userStr).id : 2
 
+      const computedIntegrity = Math.max(0, Math.min(100, 100 - liveSuspicionScore))
+
       // Submit results to backend with interview answers and sessionId
       await api.post(`/individual/submit-assessment`, {
         session_id: sessionId,
@@ -505,8 +508,8 @@ function TestStep({ sessionId, data, resumeId, interviewAnswers, onComplete }: {
         user_id: userId,
         mcq_score: mcqScore,
         dsa_code: codeSolution,
-        dsa_feedback: codeOutput || { success: true },
-        integrity_score: 95
+        dsa_feedback: codeOutput || { success: false, not_run: true, test_results: [] },
+        integrity_score: computedIntegrity
       })
 
       onComplete()
@@ -522,7 +525,14 @@ function TestStep({ sessionId, data, resumeId, interviewAnswers, onComplete }: {
     <div className="grid lg:grid-cols-3 gap-8 pb-10">
       {/* Monitoring Sidebar */}
       <div className="lg:col-span-1 space-y-6">
-         <ProctorStream sessionId={sessionId} />
+         <ProctorStream
+           sessionId={sessionId}
+           onStatsUpdate={(s) => {
+             if (typeof s?.suspicion_score === "number") {
+               setLiveSuspicionScore(s.suspicion_score)
+             }
+           }}
+         />
          <Card className="p-8 border-slate-200 rounded-[2.5rem] bg-slate-900 text-white space-y-6 shadow-2xl">
            <div className="w-12 h-12 bg-emerald-500/10 text-emerald-400 rounded-2xl flex items-center justify-center">
              <ShieldCheck className="w-7 h-7" />
@@ -733,7 +743,10 @@ function ReportStep({ sessionId, onReset }: { sessionId: string, onReset: () => 
   const screener = data?.screener
   const assessment = screener?.assessment
   const integrityLogs = data?.integrity || []
-  const integrityScore = Math.max(0, 100 - integrityLogs.reduce((acc: number, log: any) => acc + (log.score_increment || 0), 0))
+  const scores = data?.scores || {}
+  const integrityScore = typeof data?.integrity_score === "number"
+    ? data.integrity_score
+    : Math.max(0, 100 - (data?.suspicion_score ?? integrityLogs.reduce((acc: number, log: any) => acc + (log.score_increment || 0), 0)))
   const mockInterviewFeedback = data?.mock_interview_feedback || {}
   const dsaFeedback = data?.dsa_feedback || {}
 
@@ -845,6 +858,28 @@ function ReportStep({ sessionId, onReset }: { sessionId: string, onReset: () => 
             <p className="text-slate-500 font-medium">AI-generated evaluation of your interview responses</p>
           </div>
         </div>
+
+        {/* Score Summary Breakdown */}
+        {(scores.technical_score !== undefined || scores.mcq_score !== undefined) && (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Technical Score</p>
+              <p className="text-2xl font-black text-slate-900 mt-1">{scores.technical_score ?? 0}%</p>
+            </div>
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">MCQ Score</p>
+              <p className="text-2xl font-black text-slate-900 mt-1">{scores.mcq_score ?? 0}%</p>
+            </div>
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">DSA Score</p>
+              <p className="text-2xl font-black text-slate-900 mt-1">{scores.dsa_score ?? 0}%</p>
+            </div>
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Interview Score</p>
+              <p className="text-2xl font-black text-slate-900 mt-1">{scores.interview_score ?? 0}%</p>
+            </div>
+          </div>
+        )}
 
         <div className="space-y-6">
           <div className="p-6 bg-purple-50 border-2 border-purple-100 rounded-2xl">

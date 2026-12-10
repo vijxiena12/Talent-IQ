@@ -92,22 +92,44 @@ Candidate's Answers:
 Based on these answers, provide constructive feedback on the candidate's performance. Return ONLY valid JSON, no extra text, directly parseable by json.loads().
 
 {{
+  "interview_score": 75,
   "overall_impression": "1-2 sentence overall impression.",
   "strengths": ["strength 1", "strength 2"],
   "areas_for_improvement": ["area 1", "area 2"],
   "technical_accuracy": "A brief comment on technical accuracy.",
   "vocal_confidence": "Comment on clarity, pacing, and use of filler words."
-}}"""
+}}
+
+interview_score must be an integer from 0 to 100 reflecting technical depth, relevance, and clarity."""
+
+
+def _heuristic_interview_score(answers: List[dict], voice_stats: dict) -> float:
+    """Compute a bounded fallback score (0-100) from answer completeness and filler rate."""
+    if not answers:
+        return 0.0
+    answered = [a for a in answers if str(a.get("answer", "")).strip()]
+    if not answered:
+        return 0.0
+    avg_words = sum(len(str(a.get("answer", "")).split()) for a in answered) / len(answers)
+    completeness = min(1.0, len(answered) / len(answers))
+    depth = min(1.0, avg_words / 25.0)
+    filler_penalty = min(15.0, float(voice_stats.get("filler_rate", 0.0)) * 0.5)
+    raw = (completeness * 45.0) + (depth * 50.0) - filler_penalty
+    return round(max(10.0, min(95.0, raw)), 1)
+
 
 def run(answers: List[dict]) -> dict:
     if not answers:
         return {
+            "interview_score": 0.0,
             "overall_impression": "No answers provided.",
             "strengths": [],
             "areas_for_improvement": ["Please provide answers during the interview."],
-            "technical_accuracy": "N/A"
+            "technical_accuracy": "N/A",
+            "voice_analysis": _analyze_filler_words([]),
         }
 
+    voice_stats = _analyze_filler_words(answers)
     prompt = _build_prompt(answers)
     logger.info(f"Evaluating interview answers via {MODEL}...")
     
@@ -120,18 +142,24 @@ def run(answers: List[dict]) -> dict:
             clean = clean[start:end]
 
         data = json.loads(clean)
-        
-        # Merge voice analysis
-        voice_stats = _analyze_filler_words(answers)
+        raw_score = data.get("interview_score")
+        try:
+            score = float(raw_score)
+            score = round(max(0.0, min(100.0, score)), 1)
+        except (TypeError, ValueError):
+            score = _heuristic_interview_score(answers, voice_stats)
+
+        data["interview_score"] = score
         data["voice_analysis"] = voice_stats
-        
         return data
 
     except Exception as e:
         logger.warning(f"Parse failed ({e}), using fallback evaluation")
         return {
+            "interview_score": _heuristic_interview_score(answers, voice_stats),
             "overall_impression": "The candidate provided answers, but the detailed evaluation could not be completed.",
             "strengths": ["Communicated during the interview"],
             "areas_for_improvement": ["Need more detailed technical responses"],
-            "technical_accuracy": "Evaluation unavailable."
+            "technical_accuracy": "Evaluation unavailable (fallback scoring applied).",
+            "voice_analysis": voice_stats,
         }

@@ -223,6 +223,9 @@ def get_candidates(jd_id: int):
             "uploaded_at": r.uploaded_at.isoformat() if r.uploaded_at else None,
             "assessment": {
                 "mcq_score": assessment.mcq_score,
+                "dsa_score": (assessment.dsa_feedback or {}).get("score", 0.0),
+                "interview_score": (assessment.interview_feedback or {}).get("interview_score", 0.0),
+                "technical_score": assessment.overall_score,
                 "integrity_score": assessment.integrity_score,
                 "overall_score": assessment.overall_score,
                 "dsa_code": assessment.dsa_code,

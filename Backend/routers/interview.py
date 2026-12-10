@@ -9,7 +9,7 @@ from pathlib import Path
 
 from database import SessionLocal, User, create_resume, Resume
 from api_utils import create_session, get_session, update_session, decode_base64_frame, log_integrity_event
-from dependencies import get_detectors, get_session_proctor_lock
+from dependencies import get_detectors, get_session_proctor_lock, get_session_behavior_engine
 from vector_store import store_resume_chunks, store_jd_requirements_tagged, store_skills, vector_scope, tag_scope_metadata
 from extractor import extract_resume, extract_skills
 from test_main_cli import _extract_jd_requirements, _extract_resume_skill_items
@@ -271,7 +271,7 @@ def get_results(session_id: str):
         raise HTTPException(status_code=404, detail="Session not found")
 
     # Get behavior summary from session-isolated rules engine (or persisted session summary)
-    _, _, _, rules_obj = get_detectors(session_id)
+    rules_obj = get_session_behavior_engine(session_id)
     behavior_summary = session.get("behavior_summary") or rules_obj.get_behavior_summary()
 
     screener = session.get("screener")
@@ -329,10 +329,18 @@ def get_results(session_id: str):
             }
         }
 
+    suspicion = float(session.get("suspicion_score") or 0.0)
+    default_integrity = round(max(0.0, min(100.0, 100.0 - suspicion)), 1)
+    scores = session.get("scores") or {
+        "integrity_score": default_integrity,
+    }
+
     return {
         "screener": screener,
         "integrity": session.get("integrity"),
-        "suspicion_score": session.get("suspicion_score"),
+        "suspicion_score": suspicion,
+        "integrity_score": scores.get("integrity_score", default_integrity),
+        "scores": scores,
         "behavior_summary": behavior_summary,
         "behavior_data": session.get("behavior_data", []),
         "mock_interview_feedback": session.get("mock_interview_feedback", {}),
