@@ -90,4 +90,3 @@ From `backend/`:
 ```powershell
 .\venv\Scripts\python.exe -c "import os, sys, unittest; os.environ['TALENTIQ_JWT_SECRET']='test-secret'; sys.path.insert(0, 'tests'); mods = ['test_chromadb_isolation', 'test_proctoring_isolation', 'test_assessment_scoring', 'test_auth_rbac', 'test_ai_fallbacks_and_sandbox']; suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromName(m) for m in mods]); res = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(0 if res.wasSuccessful() else 1)"
 ```
-*(Note: `backend/tests/test_auth.py` uses `pytest`, which is not listed in `requirements.txt` by default.)*

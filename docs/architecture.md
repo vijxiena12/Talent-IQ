@@ -83,6 +83,5 @@ graph LR
 - `pages/recruiter/` — `RecruiterDashboard.tsx`, `JobOpenings.tsx`, `Resumes.tsx`, `Analytics.tsx`, `AIInsights.tsx`, `Screening.tsx`
 - `pages/common/` — `Dashboard.tsx`, `Preview.tsx`, `Settings.tsx`
 - `components/layout/` — `AppSidebar`, `SketchyDashboardLayout`, `SketchyCard`, `sidebar`, `ProtectedRoute`
-- `components/{auth,hero,interview,ui}/` — Domain and reusable UI primitives
+- `components/{auth,interview,ui}/` — Domain and reusable UI primitives
 - `lib/api.ts` — Axios client with automatic `Authorization: Bearer` header injection and `401`/`404` session cleanup
-- `legacy/` — Archived v1 `.jsx` pages/components and old `vite.config.js` (unreferenced by the active TypeScript app)
