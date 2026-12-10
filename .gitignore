@@ -1,6 +1,6 @@
 # Python
 venv/
-Backend/venv/
+backend/venv/
 __pycache__/
 *.pyc
 *.pyo
@@ -10,19 +10,24 @@ node_modules/
 
 # Environment
 .env
+backend/.env
+frontend/.env
 
-# Databases
+# Databases & Runtime Storage
 .chroma_db/
+backend/.chroma_db/
 *.db
 *.db-wal
 *.db-shm
-Backend/data/resumes/
-Backend/dummy_resume.pdf
-Backend/error.log
+backend/data/
+backend/error.log
+
+# Model Weights (large local binaries)
+*.pt
 
 # Build
 dist/
 build/
 
 # Scratch / Debug
-Backend/scratch/
+backend/scratch/
