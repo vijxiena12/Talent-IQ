@@ -171,13 +171,7 @@ def get_or_create_google_user(email: str) -> User:
     try:
         user = db.query(User).filter(User.email == email).first()
         if not user:
-            # Specific mappings requested by user
-            role = "INDIVIDUAL" # Default
-            if email == "moksh8600.beaift24@chitkara.edu.in":
-                role = "RECRUITER"
-            elif email == "mokshkulshrestha@gmail.com":
-                role = "INDIVIDUAL"
-            
+            role = "INDIVIDUAL"
             # For Google users, we don't need a real password hash
             user = User(email=email, password_hash="GOOGLE_OAUTH_ACCOUNT", role=role)
             db.add(user)

@@ -51,13 +51,18 @@ api.interceptors.request.use((config) => {
   return Promise.reject(error);
 });
 
-// Response interceptor to handle unauthorized errors
+// Response interceptor to handle unauthorized or deleted-user errors
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    const status = error.response?.status;
+    const detail = error.response?.data?.detail;
+    if (status === 401 || (status === 404 && detail === "User not found")) {
       localStorage.removeItem("user");
-      window.location.href = "/login";
+      localStorage.removeItem("isAuth");
+      if (window.location.pathname !== "/login" && window.location.pathname !== "/signup") {
+        window.location.href = "/login";
+      }
     }
     return Promise.reject(error);
   }
